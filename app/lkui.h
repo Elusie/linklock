@@ -1,0 +1,103 @@
+// lkui.h -- the model shared by the guard (lktray.cpp) and the window (lkui.cpp).
+//
+// Only one copy of these structures exists: the guard fills them from `lkctl display panels
+// --json` and the window draws what it is given, so the UI can never show a display that is not
+// really there.
+
+#pragma once
+
+#include <windows.h>
+
+// One entry per active display, physical panel or LinkLock monitor alike.
+struct Panel
+{
+    UINT32 id = 0;
+    wchar_t name[64] = L"";
+    // w/h is the mode the target is driven at; rw/rh is the desktop rectangle Windows gave it.
+    // For a LinkLock monitor these two disagree whenever Windows falls back to the generic
+    // 1080p monitor INF, which is what makes the desktop smaller than the mirror can draw.
+    UINT32 w = 0, h = 0, refresh = 60;
+    UINT32 rw = 0, rh = 0;
+    long x = 0, y = 0;
+    wchar_t conn[16] = L"";       // "DP", "HDMI", "Virtual", ... straight from the path info
+    bool linklock = false;        // our own driver owns this target
+    bool hasMode = false;
+};
+
+// A driver slot: what we asked the LinkLock adapter to host, and what OS target it became.
+struct Slot
+{
+    UINT slot = 0;
+    UINT w = 0, h = 0, refresh = 0;
+    UINT32 targetId = 0;
+    bool arrived = false;
+};
+
+// A standalone LinkLock monitor asked for on the "Virtual displays" page: the mode, and the Windows
+// scale to put on it. These are pinned to slots kVirtSlotBase..7 while mirrors own slots
+// 0..maxMirrors-1. The pinning is not cosmetic: the driver keys a monitor's identity on its slot
+// (GUID_LK_CONTAINER(slot)), so Windows keeps remembering the desktop position and the scale of a
+// virtual display even when mirrors come and go around it.
+struct VirtReq
+{
+    UINT w = 1920, h = 1080, refresh = 60;
+    int scale = 100;              // 100, 125, 150, 175 or 200 percent
+};
+static const int kVirtSlotBase = 4;
+static const int kVirtMax      = 4;   // slots 4..7 of the adapter's 8
+
+// Settings, mirrored in lktray.ini. Defaults fit any machine: two mirrors, snap on drop.
+// There is deliberately no "keep the screens awake" option: the entire point of LinkLock is that
+// the real panels may sleep or be switched off, and the desktop still does not rearrange because
+// the mirrors stay connected. Holding the panels awake would hide the very thing this guarantees.
+struct Settings
+{
+    int maxMirrors = 2;
+    bool autoSnap = true;      // move a mirror onto a panel the moment its link drops
+    bool enabled = true;       // master switch; off = the guard does nothing at all
+    // Linking the LinkLock displays onto the panels is not a setting. There used to be a
+    // "start_links" here and a checkbox for it; a display that is only sometimes there is not a
+    // guarantee at all, so linking is now unconditional whenever enabled is on.
+    VirtReq virt[kVirtMax];
+    int virtCount = 0;         // standalone virtual displays to keep present
+    UINT32 noLink[16] = {};    // panels the user switched LinkLock off for, by target id
+    int noLinkCount = 0;
+};
+
+// ------------------------------------------------------------ guard side (lktray.cpp)
+
+extern Settings g_set;
+extern HINSTANCE g_hInst;
+
+void Log(const wchar_t* fmt, ...);
+bool RunLkctl(const wchar_t* args, wchar_t* out, size_t outChars, int* exitCode);
+UINT ReadPanels(Panel* out, UINT max);
+UINT ReadSlots(Slot* out, UINT max);
+const Panel* MirrorForMode(const Panel* panels, UINT count, UINT w, UINT h, long x, long y);
+const Panel* MirrorHoldingRect(const Panel* panels, UINT count, UINT w, UINT h, long x, long y);
+void EnsureMirrors(void);                 // one mirror per watched panel, where needed
+void LinkLockPanel(const Panel& panel);   // give this panel its mirror, on its rectangle
+void UnlinkPanel(UINT32 panelId);         // release the mirror that guards this panel
+bool CreateVirtualDisplays(int count, UINT w, UINT h, UINT refresh, int scalePercent,
+                           wchar_t* note, size_t noteChars);  // add standalone monitors; note = why not
+void ReleaseDisplay(UINT32 targetId);     // remove one LinkLock monitor (mirror or standalone)
+bool SetDisplayScale(UINT32 targetId, int scalePercent);      // Windows per-monitor scale, 100..200
+void RestoreEverything(void);             // drop every LinkLock monitor, panels get their areas back
+void DoSync(const wchar_t* why);          // put each desktop rectangle back in line with its mode
+void SaveSettings(void);                  // write g_set back to lktray.ini
+extern bool g_view;                       // started as `lktray.exe --view`: look, never change
+bool AutoStartGet(void);                  // is there a per-user logon entry?
+void AutoStartSet(bool on);
+void Rebaseline(void);                    // the guard forgets what it watched and re-reads it
+
+// ------------------------------------------------------------ window side (lkui.cpp)
+
+void UiShow(void);            // create the window if needed, then bring it to the front
+// The Windows light/dark decision (Settings > Personalization > Colors). The tray needs it for its
+// shell mark: the navy plate in the ordinary mark is the same value as a dark taskbar, so a dark
+// machine gets linklock-dark.ico and a light machine linklock.ico - both come from make_logo.py.
+bool UiDarkMode(void);         // the palette the window is drawing with
+bool UiThemeWantsDark(void);   // what the setting says right now
+bool UiIsOpen(void);
+void UiRefresh(void);         // topology changed: repaint if the window is up
+void UiClose(void);           // used on Exit

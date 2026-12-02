@@ -1,0 +1,22 @@
+* text=auto
+*.ps1  text eol=crlf
+*.cmd  text eol=crlf
+*.iss  text eol=crlf
+*.isl  text eol=crlf
+*.inf  text eol=crlf
+*.ini  text eol=crlf
+*.bat  text eol=crlf
+*.cpp  text eol=lf
+*.h    text eol=lf
+*.py   text eol=lf
+*.md   text eol=lf
+*.ico  binary
+*.bmp  binary
+*.png  binary
+*.exe  binary
+*.dll  binary
+*.cat  binary
+*.pfx  binary
+*.cer  binary
+*.zip  binary
+*.bin  binary

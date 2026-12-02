@@ -1,0 +1,13 @@
+// LinkLock's own logo, compiled into the exe.
+//
+// Two jobs. Explorer shows it on lktray.exe itself, and lktray.cpp can fall back to it
+// (MAKEINTRESOURCEW(1), or 2 for the dark-mode mark) if the .ico is not sitting next to the exe. The
+// files it embeds are the ones build/make_logo.py writes: the mark at 16, 20, 24, 32, 40, 48, 64,
+// 128 and 256, so tray, title bar, taskbar, Alt+Tab and Explorer each get a size they do not have to
+// resample. Resource 2 is the same glyph with the navy plate swapped for off-white, which is what a
+// dark taskbar and a dark title bar need - navy on near-black is the same colour.
+//
+// Compiled by build/build-tray.ps1 (rc.exe) and linked into lktray.exe.
+
+1 ICON "linklock.ico"
+2 ICON "linklock-dark.ico"

@@ -1,0 +1,12 @@
+; lkidd.def -- what the UMDF host looks for in the driver DLL.
+;
+; WUDFHost loads the DLL and then resolves FxDriverEntryUm (the entry point that
+; WdfDriverStubUm.lib provides, which in turn calls our DriverEntry). It has to be an
+; EXPORT, not the image entry point: the image entry point belongs to the C runtime
+; (_DllMainCRTStartup), and pointing it at FxDriverEntryUm makes the loader call
+; DriverEntry as a DllMain with a module handle where the driver object belongs.
+; Verified against an inbox UMDF 2 driver (UcmCx.dll): entry point in the CRT startup
+; code, FxDriverEntryUm exported separately.
+LIBRARY lkidd
+EXPORTS
+    FxDriverEntryUm

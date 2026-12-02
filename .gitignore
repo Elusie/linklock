@@ -1,0 +1,25 @@
+# build output
+out/
+*.obj
+*.exe.obj
+*.map
+*.exp
+*.lib
+*.pdb
+
+# logs and one-off probe output
+build/*.log
+build/logs/
+*.log
+
+# python helpers
+__pycache__/
+*.pyc
+
+# local scratch
+*.tmp
+/TMP/
+
+# built packages: build\make-package.ps1 + installer\build-installer.ps1 reproduce these
+/dist/
+/build/gfx-config-dump.txt

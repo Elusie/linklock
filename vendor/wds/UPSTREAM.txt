@@ -1,0 +1,8 @@
+Windows-driver-samples snapshot, subtree video/IndirectDisplay is the reference this driver's shape derives from.
+upstream: https://github.com/microsoft/Windows-driver-samples.git
+commit:   d49bb7d72f3651952b2b6e4ad28d14fe2247eb69
+taken:    2026-12-02
+
+Only the files are kept here (MS-PL, see LICENSE). The clone's own history was moved out of
+the tree to linklock-vendor-git/wds.git so the snapshot commits here as plain files; delete that
+directory and re-clone upstream if you want the history back.

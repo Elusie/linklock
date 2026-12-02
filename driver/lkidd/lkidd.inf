@@ -1,0 +1,89 @@
+;
+; lkidd.inf -- LinkLock virtual display adapter (UMDF 2 / IddCx)
+;
+; Derived in structure from the Microsoft IddSampleDriver INF (MS-PL).
+; The build script converts this file to UTF-16 when it is staged, which is what
+; pnputil expects.
+;
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = Display
+ClassGuid   = {4d36e968-e325-11ce-bfc1-08002be10318}
+ClassVer    = 2.0
+Provider    = %ManufacturerName%
+CatalogFile = lkidd.cat
+PnPLockDown = 1
+; Bump both the date and the version with every driver change: pnputil keeps the older package
+; when the number does not move, and the tray's update path silently keeps running the old DLL.
+DriverVer   = 12/02/2026,1.0.3.0
+
+[Manufacturer]
+%ManufacturerName% = Standard,NTamd64
+
+[Standard.NTamd64]
+; a device made by SwDeviceCreate(L"LKIDD", ...) gets the hardware id SWD\LKIDD, so that is what
+; has to be listed here; a bare "LKIDD" never matches and PnP then throws the node away again
+%DeviceName% = LkInstall, SWD\LKIDD
+%DeviceName% = LkInstall, Root\LKIDD
+
+; ============================== UMDF device ==============================
+
+[LkInstall.NT]
+Include   = WUDFRd.inf
+Needs     = WUDFRd.NT
+CopyFiles = UMDriverCopy
+
+[LkInstall.NT.HW]
+Include = WUDFRd.inf
+Needs   = WUDFRd.NT.HW
+AddReg  = LkHardwareDeviceSettings
+
+[LkHardwareDeviceSettings]
+; IndirectKmd is the kernel-side half of the indirect display class extension.
+HKR,,UpperFilters,%REG_MULTI_SZ%,"IndirectKmd"
+; Own device pool: one WUDFHost process for LinkLock, so a fault here cannot take
+; down other user-mode drivers, and the process stays restartable.
+HKR,"WUDF","DeviceGroupId",%REG_SZ%,"LinkLockDisplayGroup"
+; Device security: the tray agent runs as the interactive user, not as SYSTEM, and it has
+; to open the control device to ask for monitors. Same syntax as the inbox RdpIdd INF.
+HKR,,Security,,"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGWGX;;;IU)"
+
+[LkInstall.NT.Services]
+Include = WUDFRd.inf
+Needs   = WUDFRd.NT.Services
+
+[LkInstall.NT.Wdf]
+UmdfService                = lkidd,LkInstall
+UmdfServiceOrder           = lkidd
+UmdfKernelModeClientPolicy = AllowKernelModeClients
+
+[LkInstall]
+UmdfLibraryVersion = $UMDFVersion$
+ServiceBinary      = %12%\UMDF\lkidd.dll
+UmdfExtensions     = IddCx0102
+
+; ============================== General ==============================
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+lkidd.dll = 1,,
+
+[DestinationDirs]
+DefaultDestDir = 12
+UMDriverCopy   = 12,UMDF
+
+[SourceDisksFiles.common]
+
+[UMDriverCopy]
+lkidd.dll
+
+[Strings]
+ManufacturerName = "LinkLock"
+DeviceName       = "LinkLock Virtual Display Adapter"
+DiskName         = "LinkLock Installation Disk"
+
+REG_MULTI_SZ = 0x00010000
+REG_SZ       = 0x00000000

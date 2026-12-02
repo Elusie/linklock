@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">
+  <title>LinkLock</title>
+  <rect x="6.25" y="15.62" width="56.25" height="46.88" fill="#181C26"/>
+  <rect x="9.38" y="18.75" width="50.00" height="40.62" fill="#E8ECF4"/>
+  <rect x="15.62" y="25.00" width="37.50" height="25.00" fill="#788498"/>
+  <rect x="9.38" y="50.00" width="50.00" height="9.38" fill="#E8ECF4"/>
+  <rect x="28.12" y="62.50" width="12.50" height="6.25" fill="#181C26"/>
+  <rect x="18.75" y="68.75" width="31.25" height="6.25" fill="#181C26"/>
+  <rect x="56.25" y="28.12" width="37.50" height="46.88" fill="#488CFF"/>
+  <rect x="62.50" y="34.38" width="25.00" height="34.38" fill="#24448C"/>
+  <rect x="68.75" y="75.00" width="12.50" height="6.25" fill="#488CFF"/>
+  <rect x="59.38" y="81.25" width="31.25" height="6.25" fill="#488CFF"/>
+</svg>
