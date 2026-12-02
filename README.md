@@ -171,17 +171,24 @@ to run elevated because `GraphicsDrivers` denies even reads to a normal window):
 ```
 HKLM\SYSTEM\CurrentControlSet\Control\GraphicsDrivers\Configuration\<names joined with +>\<nn>
     Position.cx, Position.cy            DWORD; negative places are two's complement
-    00\DwmClipBox.left/top/right/bottom
+    PrimSurfSize.cx, PrimSurfSize.cy    the surface that source drives
+HKLM\SYSTEM\CurrentControlSet\Control\GraphicsDrivers\Configuration\<names joined with +>\<nn>\<path nn>
+    DwmClipBox.left/top/right/bottom    the clip inside that surface, not a desktop place
 ```
 
-The children are `00`, `01`, ... one per connection, in the order the monitor names appear in the
-parent key's name. On this desktop the current key reads `child 00 Position=0,0` and
-`child 01 Position=3840,0` - the two LinkLock mirrors, buckets `NOEDID_1414_008B_00000000_FFFFFFFF_100`
-and `_101` - then `child 02 Position=1893,4294965136` (the TV at 1893,-2160; 4294965136 is -2160 as a
-DWORD) and `child 03 Position=7680,1080` (the PVM). Those are the live rectangles, which is why slots
-0 and 1 pair with the two Samsungs while a slot parked on empty desktop pairs with nothing. Nothing in
-this project writes there yet, and a normal window cannot; how to get that write is open (see
-`HANDOFF.md`).
+The `<nn>` children are *sources*, not monitors: a clone pair occupies one source reached by two paths,
+which is why six live displays fit in a key with four children. There are no `SM<target-id>` blobs and
+no `CM_*` values on this build (that was the Vista-to-Windows-10 layout), and the OS target ids
+(`905969920`, `922747137`) appear in no stored value - they are assigned per boot. The stable identity
+is the monitor id, buckets `NOEDID_1414_008B_00000000_FFFFFFFF_100` and `_101`, whose `_100`/`_101`
+suffix is exactly slot 0 and 1 as `lkctl query` numbers them.
+
+On this desktop the current key reads `child 00 Position=0,0` and `child 01 Position=3840,0` - the two
+LinkLock mirrors - then `child 02 Position=1893,4294965136` (the TV at 1893,-2160; 4294965136 is -2160
+as a DWORD) and `child 03 Position=7680,1080` (the PVM). Those are the live rectangles, which is why
+slots 0 and 1 pair with the two Samsungs while a slot parked on empty desktop pairs with nothing.
+Nothing in this project writes there, and a normal window cannot - but the route now favoured for
+following a panel does not need that write at all (see open item 6).
 
 ## Build
 
@@ -270,7 +277,14 @@ to fail with `DeviceIoControl: 1291` because of it.
    §Where a display's place is kept): `SnapMirror` refuses instead of moving a slot there, because
    moving a slot means writing `Position.cx/cy` under
    `HKLM\SYSTEM\CurrentControlSet\Control\GraphicsDrivers\Configuration`, which neither `lktray.exe`
-   (a normal window) nor the driver (LocalService) may write. The two ways to get that write are an
-   elevated `lkctl` verb, or a narrow ACL grant plus a driver-side write before the monitor arrives.
-   Both touch system keys outside LinkLock's own, and both need a live round-trip that moves windows,
-   so the choice waits for Karin.
+   (a normal window) nor the driver (LocalService) may write. Measured 2026-12-02: the place does not
+   have to be moved at all. A clone pair is *two paths on one source*, so pointing a LinkLock path at
+   the panel's existing source id pairs them without touching any source position - nothing can move.
+   Planned as `lkctl display pair <panelTarget> <mirrorTarget>`: query the live topology, re-point the
+   mirror path's source at the panel's source (panel path first, so it keeps priority),
+   `SDC_VALIDATE` first, then apply with `SDC_USE_SUPPLIED|SDC_ALLOW_CHANGES|SDC_SAVE_TO_DATABASE`.
+   `SDC_VALIDATE` changes nothing, so the accept/reject answer costs no desktop movement; the apply
+   still needs one live round-trip with Karin (30 s on the TV: pair, read back six rectangles, undo
+   with `display off`). Fallbacks if Windows refuses clone-attach for an IddCx target: the elevated
+   `lkctl` position verb, or a narrow ACL grant plus a driver-side write before arrival - both write
+   system keys outside LinkLock's own and are kept as plan B/plan C.
