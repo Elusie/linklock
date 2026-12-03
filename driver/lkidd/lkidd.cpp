@@ -456,12 +456,17 @@ IndirectDeviceContext::IndirectDeviceContext(_In_ WDFDEVICE WdfDevice) : m_WdfDe
 
 IndirectDeviceContext::~IndirectDeviceContext()
 {
+    // WDF reaches this after the adapter and its monitor objects are already gone: IddCx owns the
+    // objects IddCxMonitorCreate handed back and takes them down with the adapter. Calling
+    // IddCxMonitorDeparture from here works on handles that no longer exist, which corrupts the
+    // heap (c0000374) and kills WUDFHost - events 10111/10120 at every device removal. The monitor
+    // objects and their contexts are freed by their own cleanup callbacks, so only the table is
+    // ours to clear.
     for (DWORD slot = 0; slot < LK_MAX_MONITORS; slot++)
     {
-        if (m_Monitor[slot] != nullptr)
-        {
-            DepartMonitorLocked(slot);
-        }
+        m_Monitor[slot] = nullptr;
+        m_Desired[slot].InUse = FALSE;
+        m_Desired[slot].Slot  = slot;
     }
     DeleteCriticalSection(&m_Guard);
 }

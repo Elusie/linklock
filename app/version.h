@@ -31,7 +31,10 @@
 #define LK_VERSION_TEXT_W      L"0.1.0"
 #define LK_VERSION_LABEL_W     L"0.1.0 alpha"
 
-// What DriverVer says, kept here so `lkctl version` can point out a mismatch out loud.
-#define LK_DRIVER_VERSION      "0.1.0.0"
+// What DriverVer says, kept here so `lkctl version` can point out a mismatch out loud. The fourth
+// field is the driver rebuild counter: pnputil keeps the older package when the number does not
+// move, so every change to lkidd.dll bumps it (and the date in lkidd.inf) without touching the
+// release number above.
+#define LK_DRIVER_VERSION      "0.1.0.1"
 
 #endif // LK_VERSION_H

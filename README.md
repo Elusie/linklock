@@ -1,7 +1,10 @@
 # LinkLock
 
-**Current release: alpha 0.1.0** - `dist\LinkLock-Setup-0.1.0-alpha.exe`
-(sha256 `E71DA972093942D918A2A85AB2C2FB0D1693F19D4CBE0F46F156EFB7F750C6FB`, and in CHANGELOG.md).
+**Current release: alpha 0.1.0** - `dist\LinkLock-Setup-0.1.0-alpha.exe`, 2 298 166 bytes
+(sha256 `05512642F06EE1C4487BDDBCD6A1D4D74CEAA19E3D98B68D60A692CF441FE955`, also in CHANGELOG.md).
+The wizard installs the program into `C:\Program Files\LinkLock`, puts **LinkLock** and
+**LinkLock window (read only)** in a Start Menu group, starts the guard at logon and registers an
+uninstaller; the English licence page (MIT) comes from `LICENSE` in the repo root.
 *alpha* because the setup's install/uninstall round-trip and the window-driven link/unlink round-trips
 have never been run on a machine other than the one that built this one; everything else in the table
 below is verified here. The one version stamp is `app\version.h`, and `CHANGELOG.md` says what the
@@ -156,13 +159,24 @@ name, the wizard or the programs inside. Things learned while getting it to comp
   that reported success and left no `ISCC.exe` anywhere, not even an uninstall entry. The official
   installer from the project's GitHub release (`innosetup-6_7_3.exe`) works and lands in
   `%LOCALAPPDATA%\Programs\Inno Setup 6`, which `build-installer.ps1` looks in before Program Files.
-* `installer\languages\Swedish.isl` is copied out of that installation and shipped, so the wizard's
-  own buttons are Swedish wherever it is built.
-* `LinkLock.iss` has to stay UTF-8 **with a BOM**. Without the BOM ISCC reads it as ANSI and every
-  å ä ö in the Swedish text shows up in the wizard as mojibake.
+* The wizard is English and uses Inno Setup's own `Default.isl`; nothing language-related is vendored
+  in the repo. An earlier pass shipped `installer\languages\Swedish.isl` for a Swedish wizard - this
+  is a general program and not one company's Swedish tool, so that was dropped. The UI text of the
+  product, the wizard and the docs are English.
+* `LinkLock.iss` stays UTF-8 **with a BOM**. Without the BOM ISCC reads the file as ANSI and every
+  non-ASCII character shows up in the wizard as mojibake.
 * `[Setup]` has no `VersionProductVersion`/`VersionProductNumber`/`VersionText` in Inno 6 - those
   directives are made up, and ISCC stops on them. `[Tasks]` has no `checked` flag either; tasks are
   ticked unless declared `unchecked`.
+
+The wizard asks for one thing to be read: the license page, from the repo root `LICENSE` (MIT).
+`LICENSE`, `README.md` and `CHANGELOG.md` are installed under `{app}\docs` as well. The Start Menu
+gets `LinkLock` (the agent), `LinkLock window (read only)` (`lktray.exe --view`), `Read me` and
+`Uninstall LinkLock`; the tasks are "start with Windows" (the HKLM Run key, on by default) and a
+desktop shortcut (off by default). `installer\run-setup-silent.ps1` runs the built setup silently
+through `build\run-elevated.ps1` - useful for an unattended install, and it prints the helper's
+status file afterwards. A silent run skips the pages, including the license page, which is why the
+license also ships as a file.
 
 The wizard's elevated half is the same `installer\linklock-setup-helpers.ps1` that answers the
 uninstall. It does what `build\install-admin.ps1` does - certificate into the machine stores,

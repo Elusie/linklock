@@ -78,6 +78,19 @@ function Lkidd-Devices
         Where-Object { $_.InstanceId -like '*LKIDD*' }
 }
 
+# WUDFHost keeps lkidd.dll loaded for a while after the last device node is gone. Deleting the driver
+# package while such a host is still alive is what produces the user-mode driver crash event
+# (10111/10120): both halves of this script therefore take the device down and wait here first.
+function Wait-HostGone
+{
+    # There is no clean way to ask which WUDFHost still holds lkidd.dll: enumerating the modules of
+    # that process comes back empty even elevated, so the scan that looks correct here quietly never
+    # waits (measured 2026-12-03). A fixed pause is what actually helps, and it is short because the
+    # host normally exits on its own within a few seconds of the last device going away.
+    Say '   giving the driver host 10 s to shut down'
+    Start-Sleep -Seconds 10
+}
+
 # LINKLOCK_NODEVICE=1 lets a test install skip the device creation, so an installer can be
 # verified on a working desktop without moving anyone's windows. The wizard itself never sets it.
 if ($env:LINKLOCK_NODEVICE -eq '1') { $NoDevice = $true }
@@ -139,6 +152,26 @@ if ($Mode -eq 'install')
         $out = & icacls.exe $DataDir /grant "*S-1-5-18:(OI)(CI)F" "*S-1-5-19:(OI)(CI)M" `
                                 "*S-1-5-20:(OI)(CI)M" "*S-1-5-6:(OI)(CI)M" 2>&1
         $out | ForEach-Object { Say "   $_" }
+    }
+
+    # The device has to be down before its package is deleted. pnputil /delete-driver /uninstall /force
+    # on a running adapter takes WUDFHost down with it: heap corruption (c0000374), one WER AppCrash and
+    # a pair of System events 10111/10120 per occurrence, measured on this machine 2026-12-03 while the
+    # adapter still had two live monitors. A plain /remove-device of the same adapter is clean, which is
+    # why the uninstall half already removes the device first - the install half has to match it.
+    Step 'stop the agent and take the device down' {
+        Get-Process -Name 'lktray' -ErrorAction SilentlyContinue | ForEach-Object {
+            Say "   stopping lktray (pid $($_.Id))"
+            Stop-Process -Id $_.Id -Force
+        }
+        Start-Sleep -Seconds 2
+        foreach ($d in Lkidd-Devices)
+        {
+            Say "   removing device $($d.InstanceId)"
+            & pnputil.exe /remove-device $d.InstanceId 2>&1 | ForEach-Object { Say "   $_" }
+        }
+        Wait-HostGone
+        Start-Sleep -Seconds 2
     }
 
     Step 'remove an older published lkidd package' {
@@ -215,6 +248,7 @@ if ($Mode -eq 'uninstall')
             Say "   removing $($d.InstanceId)"
             & pnputil.exe /remove-device $d.InstanceId 2>&1 | ForEach-Object { Say "   $_" }
         }
+        Wait-HostGone
     }
 
     Step 'remove the published driver package' {

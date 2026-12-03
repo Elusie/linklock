@@ -1,15 +1,20 @@
-﻿; LinkLock.iss -- the Swedish Setup wizard for LinkLock (x64).
+﻿; LinkLock.iss -- the LinkLock setup wizard (x64).
 ;
-; Build:  build\build.ps1            (compiles the driver and the programs into out\)
-;         build\make-package.ps1     (signs the driver package into dist\driver)
-;         installer\build-installer.ps1   (runs ISCC on this file)
+; Build:  build\build.ps1                  (compiles the driver and the programs into out\)
+;         build\make-package.ps1           (signs the driver package into dist\driver)
+;         installer\build-installer.ps1    (runs ISCC on this file)
 ;
-; What the wizard does, in order: welcome -> "viktigt att veta" -> tasks (start with Windows)
-; -> ready -> files -> elevated driver install (installer\linklock-setup-helpers.ps1) -> finish.
+; What the wizard does, in order: welcome -> license (LICENSE) -> tasks (start with Windows,
+; desktop shortcut) -> ready -> files -> elevated driver install
+; (installer\linklock-setup-helpers.ps1) -> finish.
 ;
 ; The driver install needs the certificate trust, the registry permission and the driver store
 ; work, so everything except the file copy lives in the helper script, which is also what the
 ; uninstaller calls.
+;
+; The wizard is English like the rest of the product: this is a general program, not one company's
+; Swedish booking tool, so there are no Swedish strings and no localised .isl in here. The one page
+; that asks the person to read something is the license page (MIT, repo root LICENSE).
 
 #define MyAppName      "LinkLock"
 ; MyAppVersion is the driver's version: keep it equal to DriverVer's version field in
@@ -48,6 +53,9 @@ SetupIconFile=..\out\linklock.ico
 Compression=lzma2/ultra64
 SolidCompression=yes
 WizardStyle=modern
+; The license page: the repo root LICENSE (MIT), shown as a page of its own. A silent install skips
+; pages, so the copy installed into {app}\docs is the one that stays readable afterwards.
+LicenseFile=..\LICENSE
 ; The setup's OWN version resource: AppVersion is what lands in ProductVersion, and this ISCC
 ; (6.7.3) knows no VersionVersion/VersionDescription/VersionCompany directive, so the file
 ; version field stays empty by construction. The number a report has to quote is therefore in the
@@ -58,14 +66,14 @@ WizardStyle=modern
 SignedUninstaller=no
 
 [Languages]
-; Swedish.isl comes from the Inno Setup distribution it was written with, kept in the repo so
-; the wizard is Swedish (including its buttons) wherever it is built.
-Name: "sv"; MessagesFile: "languages\Swedish.isl"
+; English: the built-in message file of the Inno Setup version this was built with.
+Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
-Name: "autostart"; \
-  Description: "Starta LinkLock i bakgrunden när Windows startar"; \
-  GroupDescription: "Ytterligare uppgifter:"
+Name: "autostart"; Description: "Start LinkLock in the background when Windows starts"; \
+  GroupDescription: "Additional tasks:"
+Name: "desktopicon"; Description: "Create a desktop shortcut"; \
+  GroupDescription: "Additional tasks:"; Flags: unchecked
 
 [Files]
 Source: "..\out\lktray.exe";           DestDir: "{app}"; Flags: ignoreversion
@@ -79,14 +87,20 @@ Source: "..\dist\driver\lkidd.cat";    DestDir: "{app}\pkg"; Flags: ignoreversio
 Source: "..\dist\driver\linklock-test.cer"; DestDir: "{app}\pkg"; Flags: ignoreversion
 Source: "linklock-setup-helpers.ps1";  DestDir: "{app}\pkg"; Flags: ignoreversion
 Source: "..\README.md";                DestDir: "{app}\docs"; Flags: ignoreversion isreadme
+Source: "..\LICENSE";                  DestDir: "{app}\docs"; Flags: ignoreversion
+Source: "..\CHANGELOG.md";             DestDir: "{app}\docs"; Flags: ignoreversion
 
 [Icons]
-Name: "{group}\{#MyAppName}";        Filename: "{app}\lktray.exe"
-Name: "{group}\Läs README";          Filename: "{app}\docs\README.md"
-Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\lktray.exe"
+; The Start Menu folder is the shortcut set: the agent, the same window opened read only, the
+; documentation and the uninstaller. A desktop shortcut only when the task is ticked.
+Name: "{group}\{#MyAppName}";                     Filename: "{app}\lktray.exe"
+Name: "{group}\{#MyAppName} window (read only)";  Filename: "{app}\lktray.exe"; Parameters: "--view"
+Name: "{group}\Read me";                          Filename: "{app}\docs\README.md"
+Name: "{group}\Uninstall {#MyAppName}";           Filename: "{uninstallexe}"
+Name: "{autodesktop}\{#MyAppName}";               Filename: "{app}\lktray.exe"; Tasks: desktopicon
 
 [Registry]
-; "starta i Windows" = the ordinary Run key, for every user on the machine
+; "start with Windows" = the ordinary Run key, for every user on the machine
 Root: HKLM; Subkey: "SOFTWARE\Microsoft\Windows\CurrentVersion\Run"; \
   ValueType: string; ValueName: "LinkLock"; ValueData: """{app}\lktray.exe"""; \
   Tasks: autostart; Flags: uninsdeletevalue
@@ -94,9 +108,9 @@ Root: HKLM; Subkey: "SOFTWARE\Microsoft\Windows\CurrentVersion\Run"; \
 [Run]
 Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; \
   Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\pkg\linklock-setup-helpers.ps1"" -Mode install -AppDir ""{app}"""; \
-  StatusMsg: "Installerar den virtuella skärmenheten..."; \
+  StatusMsg: "Installing the virtual display adapter..."; \
   Flags: runhidden waituntilterminated
-Filename: "{app}\lktray.exe"; Description: "Starta LinkLock nu"; \
+Filename: "{app}\lktray.exe"; Description: "Start LinkLock now"; \
   Flags: postinstall nowait skipifsilent
 
 [UninstallRun]
@@ -110,46 +124,6 @@ Type: filesandordirs; Name: "{commonappdata}\LinkLock"
 Type: dirifempty;     Name: "{app}\pkg"
 
 [Code]
-var
-  InfoPage: TWizardPage;
-
-procedure AddInfoPage;
-var
-  Memo: TNewMemo;
-begin
-  InfoPage := CreateCustomPage(wpWelcome,
-    'Viktigt att veta', 'Läs det här innan du installerar LinkLock');
-  Memo := TNewMemo.Create(InfoPage.Surface);
-  Memo.Parent := InfoPage.Surface;
-  Memo.ReadOnly := True;
-  Memo.WordWrap := True;
-  Memo.ScrollBars := ssVertical;
-  Memo.Left := 0;
-  Memo.Top := 0;
-  Memo.Width := InfoPage.SurfaceWidth;
-  Memo.Height := InfoPage.SurfaceHeight;
-  Memo.Lines.Text :=
-    'LinkLock lägger till en egen virtuell skärmenhet, LinkLock Virtual Display Adapter, och ' +
-    'ett program i meddelandefältet. Installationen kräver administratör.' + #13#10#13#10 +
-    'DETTA ÄR EN ALFAVERSION' + #13#10 +
-    'Den här utgåvan har inte provkörts på någon annan dator än den där den byggdes. Den som ' +
-    'installerar bör ha en extra skärm och kunna starta om datorn, och räkna med att skärmarna ' +
-    'släcks och tänds under installationen.' + #13#10#13#10 +
-    'CERTIFIKATET' + #13#10 +
-    'Windows laddar bara en drivrutin som är signerad. Paketet är därför signat med LinkLocks ' +
-    'eget självsignerade testcertifikat, och under installationen läggs certifikatet in i ' +
-    'Windows egen lista över betrodda certifikat (Rot och TrustedPublisher). Det är ett ' +
-    'testcertifikat och inte en säkerhetsgräns. Avinstallationen tar bort certifikatet igen.' +
-    'VAD SOM SKRIVS' + #13#10 +
-    'Programmen läggs i C:\Program Files\LinkLock. Inställningarna sparas i registernyckeln ' +
-    'HKEY_LOCAL_MACHINE\SOFTWARE\LinkLock och loggarna skrivs i C:\ProgramData\LinkLock. ' +
-    'Drivrutinen läggs i Windows drivrutinsarkiv.' + #13#10#13#10 +
-    'SKÄRMAR OCH FÖNSTER' + #13#10 +
-    'Installationen skapar en extra skärm. LinkLock kan visa dina sparade skärmar på den, och ' +
-    'då flyttas fönstren till den plats de hade tidigare. Vill du inte det kan du låta bli att ' +
-    'länka.';
-end;
-
 function SetupStatusText: string;
 var
   Path: string;
@@ -167,13 +141,7 @@ begin
   if CurStep = ssPostInstall then
     if SetupStatusText <> 'OK' then
       MsgBox(
-        'Filerna är installerade, men installationen av den virtuella skärmenheten ' +
-        'lyckades inte (' + SetupStatusText + ').' + #13#10#13#10 +
-        'Mer står i C:\ProgramData\LinkLock\setup.log.',
+        'The files are installed, but the virtual display adapter was not (' + SetupStatusText + ').' + #13#10#13#10 +
+        'C:\ProgramData\LinkLock\setup.log has the details.',
         mbError, MB_OK);
-end;
-
-procedure InitializeWizard;
-begin
-  AddInfoPage;
 end;

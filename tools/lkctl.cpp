@@ -628,7 +628,8 @@ static int CmdVersion(void)
     wprintf(L"  product version  : %s\n", LK_VERSION_TEXT_W);
     wprintf(L"  release level    : %s\n", L"alpha");
     wprintf(L"  built            : %hs %hs\n", __DATE__, __TIME__);
-    wprintf(L"  driver package   : DriverVer ,%hs  (driver\\lkidd\\lkidd.inf, must match)\n",
+    wprintf(L"  driver package   : DriverVer %hs  (driver\\lkidd\\lkidd.inf; its date moves "
+            L"together with this number)\n",
             LK_DRIVER_VERSION);
     wprintf(L"  setup wizard     : MyAppVersion %hs  (installer\\LinkLock.iss, must match)\n",
             LK_VERSION_STRING);

@@ -30,20 +30,9 @@ if (-not $Iscc)
     throw 'ISCC.exe not found - install Inno Setup: winget install --id JRSoftware.InnoSetup --exact'
 }
 
-# The Swedish messages file is vendored in the repository (installer\languages) so that the
-# wizard is Swedish on any machine, without relying on which languages the local Inno Setup has.
-$Vendored = Join-Path $Root 'installer\languages\Swedish.isl'
-if (-not (Test-Path $Vendored))
-{
-    $local = Join-Path (Split-Path -Parent $Iscc) 'Languages\Swedish.isl'
-    if (Test-Path $local)
-    {
-        New-Item -ItemType Directory -Force -Path (Split-Path -Parent $Vendored) | Out-Null
-        Copy-Item $local $Vendored
-        Write-Host "vendored Swedish.isl from $local"
-    }
-    else { throw "missing $Vendored and no Languages\Swedish.isl next to $Iscc" }
-}
+# The wizard is English and uses Inno Setup's own Default.isl, so nothing language-related is
+# vendored here any more. (An earlier pass shipped a Swedish .isl; the product is a general one,
+# not one company's Swedish tool, and that was dropped.)
 
 Write-Host "compiler: $Iscc"
 Remove-Item $Log -Force -ErrorAction SilentlyContinue
