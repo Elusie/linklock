@@ -202,7 +202,9 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l)
         bool sel = (di->itemState & ODS_SELECTED) != 0;
         FillRect(dc, &r, sel ? gAccentBrush : gField);
         wchar_t text[128] = {};
-        int n = (int)SendMessageW(di->hwndItem, CB_GETLBTEXT, di->itemID, (LPARAM)text);
+        int id = di->itemID < 0 ? (int)SendMessageW(di->hwndItem, CB_GETCURSEL, 0, 0) : di->itemID;
+        int n = (int)SendMessageW(di->hwndItem, CB_GETLBTEXT, id, (LPARAM)text);
+        printf("drawitem id=%d n=%d text='%ls'\n", di->itemID, n, n > 0 ? text : L"");
         if (n > 0)
         {
             SetTextColor(dc, gInk);
@@ -261,9 +263,17 @@ int main(int argc, char** argv)
 
     HWND a = CreateWindowExW(0, L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST,
                              20, 30, 240, 300, top, (HMENU)ID_A, inst, nullptr);
+    // Exactly the recipe lkui.cpp uses: owner-drawn rows AND CBS_HASSTRINGS, so CB_GETLBTEXT answers.
     HWND b = CreateWindowExW(0, L"COMBOBOX", L"",
-                             WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED,
+                             WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED |
+                             CBS_HASSTRINGS | WS_VSCROLL,
                              20, 200, 240, 300, top, (HMENU)ID_B, inst, nullptr);
+    {
+        HMODULE u = GetModuleHandleW(L"user32.dll");
+        typedef HRESULT(WINAPI* SetThemeFn)(HWND, PCWCHAR, PCWCHAR);
+        SetThemeFn fn = (SetThemeFn)GetProcAddress(u, "SetWindowTheme");
+        if (fn != nullptr) { fn(b, L"", L""); }
+    }
     SendMessageW(a, WM_SETFONT, (WPARAM)font, TRUE);
     SendMessageW(b, WM_SETFONT, (WPARAM)font, TRUE);
     for (int i = 0; i < 4; i++)

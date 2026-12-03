@@ -17,11 +17,14 @@
 ; that asks the person to read something is the license page (MIT, repo root LICENSE).
 
 #define MyAppName      "LinkLock"
-; MyAppVersion is the driver's version: keep it equal to DriverVer's version field in
-; driver\lkidd\lkidd.inf (currently 0.1.0.0, four parts there and three here), so the setup says
-; the same thing as the package. The release level is the channel: alpha means the install and
-; uninstall round-trips have not been run on a machine other than the one that built it.
-#define MyAppVersion   "0.1.0"
+; MyAppVersion is the release number - app/version.h LK_VERSION_STRING, and it goes up with every
+; release (0.1.0, 0.1.1, ...). The driver package keeps its own number in driver\lkidd\lkidd.inf
+; (DriverVer, four parts) and only moves when lkidd.dll itself changes: replacing a driver package
+; whose number HAS moved takes the adapter down once, so an app-only release ships the driver
+; unchanged and the wizard re-adds the same package. `lkctl version` prints both numbers.
+; The release level is the channel: alpha means the install and uninstall round-trips have not been
+; run on a machine other than the one that built it.
+#define MyAppVersion   "0.1.1"
 #define MyAppChannel   "alpha"
 #define MyAppPublisher "LinkLock"
 #define MyAppURL       "https://github.com/Elusie/linklock"

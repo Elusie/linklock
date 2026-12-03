@@ -631,7 +631,8 @@ static int CmdVersion(void)
     wprintf(L"  driver package   : DriverVer %hs  (driver\\lkidd\\lkidd.inf; its date moves "
             L"together with this number)\n",
             LK_DRIVER_VERSION);
-    wprintf(L"  setup wizard     : MyAppVersion %hs  (installer\\LinkLock.iss, must match)\n",
+    wprintf(L"  setup wizard     : MyAppVersion %hs  (installer\\LinkLock.iss; it moves with the "
+            L"release, the driver number above only with a driver change)\n",
             LK_VERSION_STRING);
     wprintf(L"what the machine reports:\n");
     CmdPing();

@@ -1,7 +1,10 @@
 # LinkLock
 
-**Current release: alpha 0.1.0** - `dist\LinkLock-Setup-0.1.0-alpha.exe`, 2 298 166 bytes
-(sha256 `05512642F06EE1C4487BDDBCD6A1D4D74CEAA19E3D98B68D60A692CF441FE955`, also in CHANGELOG.md).
+**Current release: alpha 0.1.1** - `dist\LinkLock-Setup-0.1.1-alpha.exe`, 2 298 037 bytes
+(sha256 `28E9B9E4EEC8FD60BEFC7E334DCC8E60299387F26B49EDBD6A3F90A3F4178CC5`, also in CHANGELOG.md).
+It carries the same driver package as 0.1.0 (`DriverVer 12/03/2026,0.1.0.1`): 0.1.1 changed the window
+and the guard, not `lkidd.dll`, and re-adding a driver package whose number HAS moved is what takes the
+adapter down.
 The wizard installs the program into `C:\Program Files\LinkLock`, puts **LinkLock** and
 **LinkLock window (read only)** in a Start Menu group, starts the guard at logon and registers an
 uninstaller; the English licence page (MIT) comes from `LICENSE` in the repo root.
@@ -149,8 +152,9 @@ broken package.
 
 `build-installer.ps1` runs Inno Setup's `ISCC.exe` over `installer\LinkLock.iss` and writes
 `dist\LinkLock-Setup-<version>-<channel>.exe`; the setup itself is not signed. `MyAppVersion` in the
-.iss is kept equal to the version field of `DriverVer` in `driver\lkidd\lkidd.inf` (three parts here,
-four there: `0.1.0` and `0.1.0.0` today) so the setup and the driver package agree. This ISCC knows no
+.iss is the release number from `app\version.h` (three parts, `0.1.1` today); the driver package keeps
+its own number in `DriverVer` (four parts, `0.1.0.1` today) and moves only when `lkidd.dll` changes.
+`lkctl version` prints both, so a stale `C:\Program Files` copy is visible from one command. This ISCC knows no
 `VersionVersion`/`VersionCompany` directive, so `AppVersion` only fills `ProductVersion` in the setup's
 own version resource - the file version field stays empty and the number has to be read from the file
 name, the wizard or the programs inside. Things learned while getting it to compile:

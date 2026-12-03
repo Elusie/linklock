@@ -1,8 +1,54 @@
 # CHANGELOG
 
-Version numbers come from one file, `app\version.h`. The two copies that cannot include it —
-`DriverVer` in `driver\lkidd\lkidd.inf` and `MyAppVersion` in `installer\LinkLock.iss` — are bumped
-with it every time.
+Version numbers come from one file, `app\version.h`. The copy that cannot include it and moves with
+the release is `MyAppVersion` in `installer\LinkLock.iss`. The other one, `DriverVer` in
+`driver\lkidd\lkidd.inf`, moves only when `lkidd.dll` itself changes: replacing a driver package whose
+number HAS moved takes the adapter down once, so an app-only release deliberately ships the driver
+package unchanged and `lkctl version` prints both numbers.
+
+## alpha 0.1.1 — 2026-12-03
+
+The whole release is the "Virtual displays" page and the opt-out, from the feedback on 2026-12-03
+07:05 and 07:25. `dist\LinkLock-Setup-0.1.1-alpha.exe`, 2 298 037 bytes,
+`sha256 28E9B9E4EEC8FD60BEFC7E334DCC8E60299387F26B49EDBD6A3F90A3F4178CC5`.
+The driver package stayed at `DriverVer 12/03/2026,0.1.0.1`: `lkidd.dll` did not change.
+
+### Fixed
+
+* **Turning LinkLock off on a monitor held.** The guard in the agent rebuilt the mirrors it had just
+  been asked to drop, so the displays came back on their own. Nothing is created any more unless the
+  display is turned on: with nothing linked and no standalone displays wanted the agent now clears the
+  adapter (`lktray.log`: `nothing linked and no standalone displays wanted -> clearing the adapter (0)`)
+  and the driver answers `SET from agent (0 monitors)` / `removed=2 now=0`. Measured on the working
+  desktop: 0 slots, and still 0 slots 20 s later, with the per-display LinkLock switch disabled on
+  every tile because there is nothing to switch off.
+* **The dropdown lists were white in a dark window.** Their rows come through `WM_DRAWITEM`
+  (`ODT_COMBOBOX`) and are filled and written from the palette; `WM_CTLCOLORLISTBOX` colours the strip
+  behind them. Screenshot after: dark rows, light text, the selected row in the accent colour.
+* **The list text was unreadable — read as "Chinese".** `CBS_HASSTRINGS` was missing next to
+  `CBS_OWNERDRAWFIXED`, so the combo kept each row as an application value and `CB_GETLBTEXT` answered
+  with nonsense. `out\combo_probe.exe` now runs the same recipe and prints
+  `drawitem id=1 n=11 text='2560 x 1440'`.
+* **Scaling and Refresh did not open at all.** A `CBS_DROPDOWNLIST` only shows a list if its window is
+  taller than its own field; these were sized to the field, so the list opened and closed on the same
+  click. The layout now gives each box `field + rows x rowH`, and the row height (28 logical, index 0,
+  which is what `CBS_OWNERDRAWFIXED` uses for every row) moves with the DPI of the monitor the window
+  is on. Measured: Size list opened at `225x170`, `cloaked=0`, on the same monitor as the window.
+* **Combobox rows were 20 px** (the class default) while everything else on the page is 28-30.
+
+### Removed
+
+* The tooltip text that told the reader the "agent" would not re-add a display. There is no tooltip
+  machinery in the window at all now, and no user-facing sentence refers to a background agent.
+* The "How many" text box. A display is added one at a time and the button says
+  `Add one virtual display`.
+
+### Tooling
+
+`tools\ui_tool.cs` (`out\ui_tool.exe`) gained `popups [class]` (every open combobox list window, its
+rectangle and whether DWM has it on a monitor — the list is a separate `ComboLBox` and PrintWindow of
+the parent never shows it), `expand <title> <control> <class> [close]`, a class filter on `press`
+(a combobox and the label in front of it answer to the same UIA name) and `shot hwnd=N`.
 
 ## alpha 0.1.0 — 2026-12-03
 

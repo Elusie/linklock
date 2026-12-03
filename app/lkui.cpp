@@ -31,8 +31,8 @@ enum
     IDC_BTN_LINK = 100,
     IDC_BTN_UNLINK, IDC_BTN_UNLINKALL,
     IDC_CHK_AUTOSTART,
-    IDC_LBL_RES, IDC_LBL_SCALE, IDC_LBL_HZ, IDC_LBL_COUNT,
-    IDC_COMBO_RES, IDC_COMBO_SCALE, IDC_COMBO_HZ, IDC_EDIT_COUNT,
+    IDC_LBL_RES, IDC_LBL_SCALE, IDC_LBL_HZ,
+    IDC_COMBO_RES, IDC_COMBO_SCALE, IDC_COMBO_HZ,
     IDC_ADD_VIRT, IDC_DEL_VIRT,
 };
 
@@ -1316,6 +1316,24 @@ static HWND MkButton(HWND parent, int id, const wchar_t* text)
     return c;
 }
 
+// A combobox that is not drawn by the theme engine: with visual styles on, the box paints itself in
+// light colours and ignores the parent's WM_CTLCOLOR*. Off, it answers to those colours.
+static void NoTheme(HWND c)
+{
+    HMODULE u = GetModuleHandleW(L"user32.dll");
+    typedef HRESULT(WINAPI* SetThemeFn)(HWND, PCWCHAR, PCWCHAR);
+    SetThemeFn fn = (SetThemeFn)GetProcAddress(u, "SetWindowTheme");
+    if (fn != nullptr) { fn(c, L"", L""); }
+}
+
+static void MkCombo(HWND h, int id, DWORD style)
+{
+    HWND c = CreateWindowExW(0, L"COMBOBOX", L"", style, 0, 0, 0, 0, h, (HMENU)(INT_PTR)id,
+                             g_hInst, nullptr);
+    NoTheme(c);
+    SendMessageW(c, WM_SETFONT, (WPARAM)gFont, TRUE);
+}
+
 static void CreateControls(HWND h)
 {
     HINSTANCE hi = g_hInst;
@@ -1339,23 +1357,27 @@ static void CreateControls(HWND h)
                                0, 0, 0, 0, h, (HMENU)(INT_PTR)IDC_CHK_AUTOSTART, hi, nullptr);
     MakeFlatButton(chk);
     // Virtual displays page
+    // CBS_OWNERDRAWFIXED: a combobox list is painted by the system in system colours, which in a dark
+    // window means white rows with white text. Owner-drawn items come through WM_DRAWITEM and can use
+    // the palette instead. There is still no way to darken the dropdown arrow itself (non-client,
+    // drawn by the theme engine), so the box keeps the system's arrow.
+    // CBS_HASSTRINGS is not optional next to CBS_OWNERDRAWFIXED: without it the combo stores each row
+    // as an application value instead of the text the app passed, and CB_GETLBTEXT hands back
+    // nonsense - which is what the "list in Chinese" of 2026-12-03 07:25 actually was.
+    const DWORD comboStyle = WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED |
+                             CBS_HASSTRINGS | WS_VSCROLL;
     CreateWindowExW(0, L"STATIC", L"Size", WS_CHILD | WS_VISIBLE, 0, 0, 0, 0, h,
                     (HMENU)(INT_PTR)IDC_LBL_RES, hi, nullptr);
-    CreateWindowExW(0, L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL,
-                    0, 0, 0, 0, h, (HMENU)(INT_PTR)IDC_COMBO_RES, hi, nullptr);
+    MkCombo(h, IDC_COMBO_RES, comboStyle);
     CreateWindowExW(0, L"STATIC", L"Scaling", WS_CHILD | WS_VISIBLE, 0, 0, 0, 0, h,
                     (HMENU)(INT_PTR)IDC_LBL_SCALE, hi, nullptr);
-    CreateWindowExW(0, L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST,
-                    0, 0, 0, 0, h, (HMENU)(INT_PTR)IDC_COMBO_SCALE, hi, nullptr);
+    MkCombo(h, IDC_COMBO_SCALE, comboStyle);
     CreateWindowExW(0, L"STATIC", L"Refresh", WS_CHILD | WS_VISIBLE, 0, 0, 0, 0, h,
                     (HMENU)(INT_PTR)IDC_LBL_HZ, hi, nullptr);
-    CreateWindowExW(0, L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST,
-                    0, 0, 0, 0, h, (HMENU)(INT_PTR)IDC_COMBO_HZ, hi, nullptr);
-    CreateWindowExW(0, L"STATIC", L"How many", WS_CHILD | WS_VISIBLE, 0, 0, 0, 0, h,
-                    (HMENU)(INT_PTR)IDC_LBL_COUNT, hi, nullptr);
-    CreateWindowExW(0, L"EDIT", L"1", WS_CHILD | WS_VISIBLE | ES_NUMBER | WS_TABSTOP,
-                    0, 0, 0, 0, h, (HMENU)(INT_PTR)IDC_EDIT_COUNT, hi, nullptr);
-    MkButton(h, IDC_ADD_VIRT, L"Add virtual display");
+    MkCombo(h, IDC_COMBO_HZ, comboStyle);
+    // No "how many" box. An exact count invites the question of what the number is for; one display
+    // per click is the whole model, and the button says it.
+    MkButton(h, IDC_ADD_VIRT, L"Add one virtual display");
     MkButton(h, IDC_DEL_VIRT, L"Remove selected display");
 }
 
@@ -1413,8 +1435,7 @@ static void Layout(HWND h)
 
     const int linkIds[] = { IDC_BTN_LINK, IDC_BTN_UNLINK, IDC_BTN_UNLINKALL, IDC_CHK_AUTOSTART };
     const int virtIds[] = { IDC_LBL_RES, IDC_COMBO_RES, IDC_LBL_SCALE, IDC_COMBO_SCALE,
-                            IDC_LBL_HZ, IDC_COMBO_HZ, IDC_LBL_COUNT, IDC_EDIT_COUNT,
-                            IDC_ADD_VIRT, IDC_DEL_VIRT };
+                            IDC_LBL_HZ, IDC_COMBO_HZ, IDC_ADD_VIRT, IDC_DEL_VIRT };
 
     if (gTab == 0)
     {
@@ -1452,7 +1473,7 @@ static void Layout(HWND h)
         Place(h, IDC_CHK_AUTOSTART, gOptions.left, gOptions.top, ow, S(h, 22), true);
         Button_SetCheck(GetDlgItem(h, IDC_CHK_AUTOSTART), AutoStartGet() ? BST_CHECKED : BST_UNCHECKED);
 
-        for (int i = 0; i < 10; i++) { ShowWindow(GetDlgItem(h, virtIds[i]), SW_HIDE); }
+        for (int i = 0; i < (int)ARRAYSIZE(virtIds); i++) { ShowWindow(GetDlgItem(h, virtIds[i]), SW_HIDE); }
     }
     else
     {
@@ -1465,15 +1486,26 @@ static void Layout(HWND h)
         int bh = S(h, 30);
         int lw = S(h, 74), fh = S(h, 24);
         const int pairs[][2] = { { IDC_LBL_RES, IDC_COMBO_RES }, { IDC_LBL_SCALE, IDC_COMBO_SCALE },
-                                 { IDC_LBL_HZ, IDC_COMBO_HZ }, { IDC_LBL_COUNT, IDC_EDIT_COUNT } };
-        const int widths[] = { S(h, 150), S(h, 110), S(h, 90), S(h, 60) };
-        for (int i = 0; i < 4; i++)
+                                 { IDC_LBL_HZ, IDC_COMBO_HZ } };
+        const int widths[] = { S(h, 150), S(h, 110), S(h, 90) };
+        // One entry per item, plus room for the selected row. A CBS_DROPDOWNLIST whose window is only
+        // one row tall opens and closes again on the same click, which is why Scaling and Refresh
+        // looked unchooseable (measured 2026-12-03: only the Size box opened, because only it had
+        // been given a dropped height).
+        const int items[] = { 4, 5, 2 };
+        const int rowH = S(h, 28);
+        for (int i = 0; i < 3; i++)
         {
             Place(h, pairs[i][0], x, y + S(h, 3), lw, S(h, 20), true);
-            // A dropdown list needs to be tall enough to hold its items; the height is the
-            // dropped-down height, not the box height.
-            int fh2 = (pairs[i][1] == IDC_COMBO_RES) ? S(h, 140) : fh;
+            int fh2 = fh + rowH * items[i];
             Place(h, pairs[i][1], x + lw, y, widths[i], fh2, true);
+            // CBS_OWNERDRAWFIXED keeps ONE row height for the whole list, and that height is both what
+            // the rows are drawn at and how tall the opened list ends up. Left alone the class answers
+            // with 20 px rows - readable, but smaller than everything else on the page - and it belongs
+            // in the layout because it has to move when the window lands on a monitor with other DPI.
+            // Index 0, not -1: in a CBS_OWNERDRAWFIXED combo the height of item 0 IS the height of every
+            // row (that is what "fixed" means), while -1 addresses the closed field.
+            SendMessageW(GetDlgItem(h, pairs[i][1]), CB_SETITEMHEIGHT, (WPARAM)0, (LPARAM)rowH);
             x += lw + widths[i] + S(h, 16);
         }
         // The buttons get their own row. Four fields plus two wide buttons do not fit side by side at
@@ -1496,7 +1528,7 @@ static void Layout(HWND h)
     if (g_view)
     {
         for (int i = 0; i < 4; i++) { EnableWindow(GetDlgItem(h, linkIds[i]), FALSE); }
-        for (int i = 0; i < 10; i++) { EnableWindow(GetDlgItem(h, virtIds[i]), FALSE); }
+        for (int i = 0; i < (int)ARRAYSIZE(virtIds); i++) { EnableWindow(GetDlgItem(h, virtIds[i]), FALSE); }
     }
 }
 
@@ -1562,14 +1594,8 @@ static void RunOp(HWND h, Op op)
         if (scl < 0 || scl > 4) { scl = 0; }
         if (hz < 0 || hz > 1) { hz = 1; }
 
-        wchar_t cnt[16] = L"1";
-        GetWindowTextW(GetDlgItem(h, IDC_EDIT_COUNT), cnt, (int)ARRAYSIZE(cnt));
-        int count = _wtoi(cnt);
-        if (count < 1) { count = 1; }
-        if (count > 4) { count = 4; }     // the adapter holds eight slots in total
-
         wchar_t note[256] = L"";
-        ok = CreateVirtualDisplays(count, widths[res], heights[res], rates[hz], scales[scl],
+        ok = CreateVirtualDisplays(1, widths[res], heights[res], rates[hz], scales[scl],
                                    note, ARRAYSIZE(note));
         // The reason goes to the log; the status line under the canvas is what the user reads, and it
         // is written from the desktop a few lines below. No modal box: it would sit on the agent's
@@ -1602,9 +1628,7 @@ static void RunOp(HWND h, Op op)
         }
         break;
     case Op::Unlink:
-        StringCchPrintfW(status, ARRAYSIZE(status),
-                         L"LinkLock off for %s. This area is ordinary desktop until you turn it back "
-                         L"on; the agent will not re-add it.", who);
+        StringCchPrintfW(status, ARRAYSIZE(status), L"LinkLock off for %s.", who);
         break;
     case Op::UnlinkAll:
         StringCchPrintfW(status, ARRAYSIZE(status),
@@ -1615,8 +1639,8 @@ static void RunOp(HWND h, Op op)
         break;
     case Op::AddVirtual:
         StringCchPrintfW(status, ARRAYSIZE(status),
-                         ok ? L"Virtual displays added - %u of them are on the desktop now."
-                            : L"No virtual displays were added - see lktray.log.",
+                         ok ? L"Virtual display added - %u are on the desktop now."
+                            : L"No virtual display was added - see lktray.log.",
                          CountLinklockDisplays());
         break;
     default:
@@ -1631,10 +1655,66 @@ static void RunOp(HWND h, Op op)
 
 // -------------------------------------------------------------- window procedure
 
+// One row of a combobox - either a row in the opened list, or (itemID -1) the closed box showing the
+// selected row. The system draws these with system colours, which in a dark window means pale rows and
+// text that disappears into them, so the row is filled and written from the palette instead.
+static void DrawComboRow(const DRAWITEMSTRUCT* dis)
+{
+    HDC dc = dis->hDC;
+    const RECT rc = dis->rcItem;
+    int idx = dis->itemID;
+    if (idx < 0) { idx = (int)SendMessageW(dis->hwndItem, CB_GETCURSEL, 0, 0); }
+
+    wchar_t text[96] = L"";
+    int len = (int)SendMessageW(dis->hwndItem, CB_GETLBTEXTLEN, idx, 0);
+    if (len > 0 && len < (int)ARRAYSIZE(text))
+    {
+        SendMessageW(dis->hwndItem, CB_GETLBTEXT, idx, (LPARAM)text);
+    }
+
+    const bool closed = (dis->itemID < 0);
+    const bool hot = (dis->itemState & ODS_SELECTED) != 0;
+    COLORREF face = gPal.dark ? gPal.panel : RGB(255, 255, 255);
+    COLORREF ink = gPal.ink;
+    if (hot) { face = gPal.accentText; ink = RGB(255, 255, 255); }
+
+    HBRUSH brush = CreateSolidBrush(face);
+    FillRect(dc, &rc, brush);
+    DeleteObject(brush);
+
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, ink);
+    HFONT f = gFont ? gFont : (HFONT)SendMessageW(dis->hwndItem, WM_GETFONT, 0, 0);
+    HFONT oldf = f ? (HFONT)SelectObject(dc, f) : nullptr;
+    RECT t = rc;
+    t.left += S(dis->hwndItem, 8);
+    t.right -= S(dis->hwndItem, 24);       // the arrow at the right end is still the system's
+    DrawTextW(dc, text, -1, &t, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    if (oldf) { SelectObject(dc, oldf); }
+
+    if (closed)
+    {
+        HPEN pen = CreatePen(PS_SOLID, 1, gPal.edge);
+        HPEN oldpen = (HPEN)SelectObject(dc, pen);
+        HBRUSH oldbr = (HBRUSH)SelectObject(dc, GetStockObject(NULL_BRUSH));
+        Rectangle(dc, rc.left, rc.top, rc.right, rc.bottom);
+        SelectObject(dc, oldpen);
+        SelectObject(dc, oldbr);
+        DeleteObject(pen);
+    }
+}
+
 static LRESULT CALLBACK UiProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 {
     switch (msg)
     {
+    case WM_CTLCOLORLISTBOX:
+        // The list part of a dropdown: its scroll bar and the strip behind the owner-drawn rows come
+        // from here, so an unhandled white frame does not sit around the dark rows.
+        SetTextColor((HDC)wp, gPal.ink);
+        SetBkColor((HDC)wp, gPal.dark ? gPal.panel : RGB(255, 255, 255));
+        return (LRESULT)BgBrush();
+
     case WM_CTLCOLORSTATIC:
         // A STATIC control answers for its own colours; left alone it draws its label in dark ink on
         // a white card in the middle of a dark window.
@@ -1660,6 +1740,7 @@ static LRESULT CALLBACK UiProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         // check box is named by id because the style's type bits went to BS_OWNERDRAW and no longer
         // say what kind of control it is.
         const DRAWITEMSTRUCT* dis = (const DRAWITEMSTRUCT*)lp;
+        if (dis->CtlType == ODT_COMBOBOX) { DrawComboRow(dis); return TRUE; }
         if (dis->CtlType == ODT_BUTTON)
         {
             if (dis->CtlID == IDC_CHK_AUTOSTART) { DrawFlatCheck(dis); }

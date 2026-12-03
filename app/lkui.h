@@ -66,6 +66,12 @@ struct Settings
     int virtCount = 0;         // standalone virtual displays to keep present
     UINT32 noLink[16] = {};    // panels the user switched LinkLock off for, by target id
     int noLinkCount = 0;
+    // A panel is mirrored only when the user asked for that panel by name. "Not switched off" is not
+    // a request: on 2026-12-03 the guard handed mirrors back to panels its owner had just switched
+    // off, and her ruling was "mirror nothing unless I turn it on". `linked` is the wanted set;
+    // `noLink` stays as the explicit off-mark, so a panel that comes back does not return by itself.
+    UINT32 linked[16] = {};     // panels the user turned LinkLock on for, by target id
+    int linkedCount = 0;
 };
 
 // ------------------------------------------------------------ guard side (lktray.cpp)

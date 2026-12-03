@@ -414,6 +414,22 @@ void LoadSettings(void)
         while (*q != L'\0' && *q != L',') { q++; }
         if (*q == L',') { q++; }
     }
+
+    // Which panels the user turned LinkLock on for. Absent (an older ini, or a fresh install) means
+    // an empty list, which under this model means "nothing is mirrored yet" - see Settings::linked.
+    wchar_t linkedText[256] = L"";
+    GetPrivateProfileStringW(L"linklock", L"linked", L"", linkedText, ARRAYSIZE(linkedText), g_ini);
+    g_set.linkedCount = 0;
+    for (const wchar_t* q = linkedText; *q != L'\0' && g_set.linkedCount < (int)ARRAYSIZE(g_set.linked); )
+    {
+        wchar_t* end = nullptr;
+        unsigned long id = wcstoul(q, &end, 10);
+        if (end == q) { break; }
+        g_set.linked[g_set.linkedCount++] = (UINT32)id;
+        q = end;
+        while (*q != L'\0' && *q != L',') { q++; }
+        if (*q == L',') { q++; }
+    }
 }
 
 // The window writes settings back through this, so the file always matches g_set.
@@ -452,6 +468,15 @@ void SaveSettings(void)
         StringCchCatW(noLink, ARRAYSIZE(noLink), part);
     }
     WritePrivateProfileStringW(L"linklock", L"no_link", noLink, g_ini);
+
+    wchar_t linked[256] = L"";
+    for (int i = 0; i < g_set.linkedCount; i++)
+    {
+        wchar_t part[32];
+        StringCchPrintfW(part, ARRAYSIZE(part), L"%s%u", (i ? L"," : L""), g_set.linked[i]);
+        StringCchCatW(linked, ARRAYSIZE(linked), part);
+    }
+    WritePrivateProfileStringW(L"linklock", L"linked", linked, g_ini);
 }
 
 // "Start with Windows" is the ordinary per-user logon entry - no elevation needed, and the
@@ -547,6 +572,42 @@ void SetPanelOptOut(UINT32 targetId, bool optedOut)
     Log(L"LinkLock for panel t=%u is now %s", targetId, optedOut ? L"off by request" : L"on again");
 }
 
+// Is this panel in the wanted set? Only an explicit "Turn LinkLock on" for this display puts it there.
+bool IsLinked(UINT32 targetId)
+{
+    for (int i = 0; i < g_set.linkedCount; i++)
+    {
+        if (g_set.linked[i] == targetId) { return true; }
+    }
+    return false;
+}
+
+void SetPanelLinked(UINT32 targetId, bool on)
+{
+    if (on)
+    {
+        if (IsLinked(targetId)) { return; }
+        if (g_set.linkedCount >= (int)ARRAYSIZE(g_set.linked)) { return; }
+        g_set.linked[g_set.linkedCount++] = targetId;
+        SetPanelOptOut(targetId, false);      // asking for LinkLock cancels an earlier "off"
+    }
+    else
+    {
+        bool moved = false;
+        for (int i = 0; i < g_set.linkedCount; i++)
+        {
+            if (g_set.linked[i] != targetId) { continue; }
+            for (int j = i; j + 1 < g_set.linkedCount; j++) { g_set.linked[j] = g_set.linked[j + 1]; }
+            g_set.linkedCount--;
+            moved = true;
+            break;
+        }
+        if (!moved) { return; }
+    }
+    SaveSettings();
+    Log(L"LinkLock wanted for panel t=%u: %s", targetId, on ? L"yes (asked for)" : L"no (asked off)");
+}
+
 // An explicit request from the window ("Turn LinkLock on for this display") outranks the size
 // ranking for one round of the allocator. Without it the click only raised the mirror budget and the
 // allocator then handed the new mirror to whatever panel it ranked first - measured 2026-12-02 17:50,
@@ -573,7 +634,12 @@ static UINT AssignPanels(const Panel* panels, UINT pc, UINT* outIdx, UINT maxOut
     UINT n = 0;
     for (UINT i = 0; i < pc && n < ARRAYSIZE(phys); i++)
     {
-        if (!panels[i].linklock && !IsOptedOut(panels[i].id)) { phys[n++] = i; }
+        // Only a panel the user named gets a mirror. A panel that is merely "not switched off" is
+        // not a request - that reading is what re-mirrored the two 4K panels on 2026-12-03.
+        if (!panels[i].linklock && IsLinked(panels[i].id) && !IsOptedOut(panels[i].id))
+        {
+            phys[n++] = i;
+        }
     }
 
     // Does a mirror already sit on this panel's rectangle?
@@ -661,7 +727,23 @@ void EnsureMirrors(void)
 
     UINT assign[16];
     UINT want = AssignPanels(panels, pc, assign, ARRAYSIZE(assign));
-    if (want == 0 && g_set.virtCount == 0) { return; }
+    if (want == 0 && g_set.virtCount == 0)
+    {
+        // Nothing is wanted, so anything still attached has to be let go. `display off <target>` only
+        // removes the path from the live desktop: the adapter keeps holding that monitor and Windows
+        // re-attaches it to the panel inside a second, which is exactly the "I turned it off and it
+        // came back on its own" of 2026-12-03 07:00. `clear` empties the driver's wanted set, and an
+        // empty wanted set has nothing left to put back.
+        Slot slots[16];
+        if (ReadSlots(slots, ARRAYSIZE(slots)) > 0)
+        {
+            int rc = 1;
+            RunLkctl(L"clear", nullptr, 0, &rc);
+            Log(L"nothing linked and no standalone displays wanted -> clearing the adapter (%d)", rc);
+            DoSync(L"after clear");
+        }
+        return;
+    }
     Panel phys[16];
     UINT physCount = 0;
     for (UINT i = 0; i < want; i++) { phys[physCount++] = panels[assign[i]]; }
@@ -1175,8 +1257,10 @@ const Panel* MirrorForMode(const Panel* panels, UINT count, UINT w, UINT h, long
 // the windows on it.
 void LinkLockPanel(const Panel& p)
 {
-    // The window asking for LinkLock on a panel cancels an earlier "off for this panel".
+    // The window asking for LinkLock on a panel cancels an earlier "off for this panel", and this is
+    // the only thing that puts the panel in the wanted set (see Settings::linked).
     SetPanelOptOut(p.id, false);
+    SetPanelLinked(p.id, true);
 
     Panel panels[24];
     UINT pc = ReadPanels(panels, ARRAYSIZE(panels));
@@ -1261,29 +1345,22 @@ void UnlinkPanel(UINT32 panelId)
     if (self == nullptr) { Log(L"unlink: display %u is gone", panelId); return; }
 
     // Say so before the mirror goes: the guard runs on a timer, and without this it would treat the
-    // missing mirror as damage and repair it a few seconds later.
+    // missing mirror as damage and repair it a few seconds later. Taking the panel out of the wanted
+    // set is what makes the choice stick; the off-mark alone only says "not now".
+    SetPanelLinked(panelId, false);
     SetPanelOptOut(panelId, true);
 
-    const Panel* m = MirrorHoldingRect(panels, pc, self->w, self->h, self->x, self->y);
-    if (m == nullptr)
+    if (MirrorHoldingRect(panels, pc, self->w, self->h, self->x, self->y) == nullptr)
     {
         Log(L"unlink: %s (%u) has no mirror to release", self->name, panelId);
-        return;
     }
 
-    // `display off <target>` applies the active topology without that path. It refuses a target
-    // that is currently primary, which happens after a panel drop moved the primary onto its mirror.
-    wchar_t args[64];
-    StringCchPrintfW(args, ARRAYSIZE(args), L"display off %u", m->id);
-    int rc = 1;
-    RunLkctl(args, nullptr, 0, &rc);
-    Log(L"unlink: %s (%ux%u) -> mirror t=%u released (%d)", self->name, self->w, self->h, m->id, rc);
-    if (rc != 0)
-    {
-        // Fall back to the full cycle: drop every mirror and rebuild the ones still wanted.
-        Rebaseline();
-        EnsureMirrors();
-    }
+    // The mirror has to leave the adapter, not just the desktop. Handing it `display off` left the
+    // monitor attached, and the driver/Windows put it back on the panel's rectangle about a second
+    // later (measured 2026-12-03 07:00: the panel switched off, then `commit: active=1` again with the
+    // panel reading as guarded once more). The guard's own exact-set call releases it for good: `set`
+    // with the smaller list, or `clear` when nothing is wanted.
+    EnsureMirrors();
     DoSync(L"after unlink");
 }
 

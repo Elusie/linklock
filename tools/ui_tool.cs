@@ -32,11 +32,45 @@ class UiTool
     [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr hwnd, out RECT r);
     [DllImport("user32.dll")] static extern bool MoveWindow(IntPtr hwnd, int x, int y, int w, int h, bool repaint);
     [DllImport("user32.dll")] static extern IntPtr SendMessageW(IntPtr h, uint msg, IntPtr w, IntPtr l);
+    // CharSet.Unicode is not decoration: with the default Ansi marshalling a wchar_t buffer comes back
+    // cut at the first 0x00 byte, which turns every class name into a single letter.
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    static extern int GetWindowTextW(IntPtr h, System.Text.StringBuilder s, int max);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    static extern int GetClassNameW(IntPtr h, System.Text.StringBuilder s, int max);
+    [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+    [DllImport("user32.dll")] static extern IntPtr GetParent(IntPtr h);
+    [DllImport("user32.dll", CallingConvention = CallingConvention.StdCall)]
+    static extern bool EnumWindows(EnumWindowsProc cb, IntPtr l);
+    delegate bool EnumWindowsProc(IntPtr h, IntPtr l);
+    // DWMWA_CLOAKED: a window that is present but painted on no monitor reads as cloaked, which is how
+    // an off-monitor dropdown ends up "open but nothing to see".
+    [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr h, int attr, out int val, int size);
 
     const uint WM_LBUTTONDOWN = 0x0201, WM_LBUTTONUP = 0x0202, WM_KEYDOWN = 0x0100, WM_KEYUP = 0x0101;
     const uint BM_CLICK = 0x00F7;    // press a BUTTON/CheckBox control, as a click would
 
     static int LParam(int x, int y) { return (y << 16) | (x & 0xFFFF); }
+
+    // Photograph one window by handle, whatever it is. PrintWindow reaches a window that is covered or
+    // parked off-screen, so no real mouse and no desktop screenshot is involved.
+    static void CaptureHandle(IntPtr hwnd, int wd, int ht, string file)
+    {
+        if (wd <= 0 || ht <= 0) { Console.WriteLine("window has no size"); return; }
+        Bitmap bmp = new Bitmap(wd, ht, PixelFormat.Format32bppArgb);
+        using (Graphics g = Graphics.FromImage(bmp))
+        {
+            IntPtr hdc = g.GetHdc();
+            // PW_RENDERFULLCONTENT (2): without it the child controls (buttons, dropdowns) come
+            // back as holes in an otherwise correct window.
+            bool ok = PrintWindow(hwnd, hdc, 2);
+            g.ReleaseHdc(hdc);
+            Console.WriteLine(string.Format("printwindow={0} {1}x{2}", ok, wd, ht));
+        }
+        bmp.Save(file, ImageFormat.Png);
+        Console.WriteLine("wrote " + file);
+    }
 
     // A probe that crashes is worse than a probe that says nothing: an unhandled exception here opens
     // a .NET error window on the user's desktop, and she cannot tell that it is a development tool and
@@ -132,29 +166,112 @@ class UiTool
             return 1;
         }
 
-        if (cmd == "shot")
+        // A combobox's list is its own top-level window (ComboLBox), created outside this process's
+        // reach and never printed by PrintWindow of the parent - which is why "the list does not open"
+        // and "the list opened off the edge of the desktop" look identical from a screenshot. This
+        // names every list window, where it is and whether DWM has it on a monitor at all.
+        if (cmd == "popups")
+        {
+            // argv[2] narrows the class; "*" lists every top-level, which is how the list window of a
+            // combobox was found under the name this Windows build actually gives it.
+            string classWant = argv.Length > 1 ? argv[1] : "ComboLBox";
+            int n = 0, seen = 0, seenDbg = 0;
+            bool ran = EnumWindows(delegate(IntPtr h, IntPtr l)
+            {
+                seen++;
+                return true;
+            }, IntPtr.Zero);
+            Console.WriteLine("EnumWindows returned " + ran + ", saw " + seen + " top-levels");
+            EnumWindows(delegate(IntPtr h, IntPtr l)
+            {
+                System.Text.StringBuilder cls = new System.Text.StringBuilder(256);
+                GetClassNameW(h, cls, 256);
+                if (classWant != "*" && cls.ToString() != classWant) { return true; }
+                bool vis = IsWindowVisible(h);
+                if (classWant == "*" && seenDbg++ < 6)
+                {
+                    Console.WriteLine(string.Format("dbg hwnd={0} class='{1}' visible={2}",
+                                                    h.ToInt64(), cls, vis));
+                }
+                if (!vis) { return true; }
+                RECT r; GetWindowRect(h, out r);
+                int cloaked = 0;
+                DwmGetWindowAttribute(h, 14, out cloaked, 4);
+                uint pid = 0; GetWindowThreadProcessId(h, out pid);
+                IntPtr owner = GetParent(h);
+                // The owning combobox is not the parent in the window-manager sense; walk up until a
+                // titled window is found, which is the app window the list belongs to.
+                IntPtr up = h;
+                System.Text.StringBuilder own = new System.Text.StringBuilder(256);
+                for (int guard = 0; guard < 8 && up != IntPtr.Zero; guard++)
+                {
+                    GetWindowTextW(up, own, 256);
+                    if (own.Length > 0) { break; }
+                    up = GetParent(up);
+                }
+                Console.WriteLine(string.Format(
+                    "list hwnd={0} class='{1}' rect=[{2},{3} {4}x{5}] cloaked={6} pid={7} owner='{8}'",
+                    h.ToInt64(), cls, r.left, r.top, r.right - r.left, r.bottom - r.top,
+                    cloaked, pid, own));
+                n++;
+                return true;
+            }, IntPtr.Zero);
+            Console.WriteLine("open list windows: " + n);
+            return n == 0 ? 1 : 0;
+        }
+
+        // Open or close a combobox's list the way the control itself does it, which is what tells
+        // "the list has nothing in it" apart from "the click never reached the control".
+        if (cmd == "expand")
         {
             AutomationElement w = FindWindow(root, argv.Length > 1 ? argv[1] : "");
             if (w == null) { Console.WriteLine("no window matching '" + want + "'"); return 1; }
-            string file = argv.Length > 2 ? argv[2] : "shot.png";
+            string ctl = argv.Length > 2 ? argv[2] : "";
+            string cls = argv.Length > 3 ? argv[3] : "";
+            bool openIt = !(argv.Length > 4 && argv[4] == "close");
+            AutomationElement c = null;
+            foreach (AutomationElement e in w.FindAll(TreeScope.Descendants,
+                         new PropertyCondition(AutomationElement.NameProperty, ctl)))
+            {
+                if (cls.Length == 0 || e.Current.ClassName == cls) { c = e; break; }
+            }
+            if (c == null) { Console.WriteLine("no control named '" + ctl + "' class '" + cls + "'"); return 1; }
+            object pat;
+            if (c.TryGetCurrentPattern(ExpandCollapsePattern.Pattern, out pat))
+            {
+                try
+                {
+                    if (openIt) { ((ExpandCollapsePattern)pat).Expand(); }
+                    else { ((ExpandCollapsePattern)pat).Collapse(); }
+                    Console.WriteLine("expanded '" + ctl + "' state=" +
+                                      ((ExpandCollapsePattern)pat).Current.ExpandCollapseState);
+                    return 0;
+                }
+                catch (Exception ex) { Console.WriteLine("expand failed: " + ex.Message); }
+            }
+            Console.WriteLine("no expand/collapse pattern on '" + ctl + "'");
+            return 1;
+        }
+
+        if (cmd == "shot")
+        {
+            // shot hwnd=N prints a window given by handle instead of by title - which is how an open
+            // combobox list (a nameless ComboLBox) gets photographed.
+            if (argv.Length > 1 && argv[1].StartsWith("hwnd="))
+            {
+                IntPtr direct = new IntPtr(long.Parse(argv[1].Substring(5)));
+                RECT dr; GetWindowRect(direct, out dr);
+                CaptureHandle(direct, dr.right - dr.left, dr.bottom - dr.top,
+                              argv.Length > 2 ? argv[2] : "shot.png");
+                return 0;
+            }
+            AutomationElement w = FindWindow(root, argv.Length > 1 ? argv[1] : "");
+            if (w == null) { Console.WriteLine("no window matching '" + want + "'"); return 1; }
             IntPtr hwnd = new IntPtr(w.Current.NativeWindowHandle);
             RECT r;
             GetWindowRect(hwnd, out r);
-            int wd = r.right - r.left, ht = r.bottom - r.top;
-            if (wd <= 0 || ht <= 0) { Console.WriteLine("window has no size"); return 1; }
-
-            Bitmap bmp = new Bitmap(wd, ht, PixelFormat.Format32bppArgb);
-            using (Graphics g = Graphics.FromImage(bmp))
-            {
-                IntPtr hdc = g.GetHdc();
-                // PW_RENDERFULLCONTENT (2): without it the child controls (buttons, dropdowns) come
-                // back as holes in an otherwise correct window.
-                bool ok = PrintWindow(hwnd, hdc, 2);
-                g.ReleaseHdc(hdc);
-                Console.WriteLine(string.Format("printwindow={0} {1}x{2}", ok, wd, ht));
-            }
-            bmp.Save(file, ImageFormat.Png);
-            Console.WriteLine("wrote " + file);
+            CaptureHandle(hwnd, r.right - r.left, r.bottom - r.top,
+                          argv.Length > 2 ? argv[2] : "shot.png");
             return 0;
         }
 
@@ -180,9 +297,22 @@ class UiTool
             AutomationElement w = FindWindow(root, argv.Length > 1 ? argv[1] : "");
             if (w == null) { Console.WriteLine("no window matching '" + want + "'"); return 1; }
             string ctl = argv.Length > 2 ? argv[2] : "";
-            AutomationElement c = w.FindFirst(TreeScope.Descendants,
-                new PropertyCondition(AutomationElement.NameProperty, ctl));
-            if (c == null) { Console.WriteLine("no control named '" + ctl + "' in '" + w.Current.Name + "'"); return 1; }
+            // A combobox takes its UIA name from the Static in front of it, so a label and its box answer
+            // to the same name. The optional class argument picks which one was meant.
+            string cls = argv.Length > 3 ? argv[3] : "";
+            AutomationElement c = null;
+            foreach (AutomationElement e in w.FindAll(TreeScope.Descendants,
+                         new PropertyCondition(AutomationElement.NameProperty, ctl)))
+            {
+                if (cls.Length == 0 || e.Current.ClassName == cls) { c = e; break; }
+            }
+            if (c == null)
+            {
+                Console.WriteLine("no control named '" + ctl + "'" +
+                                  (cls.Length == 0 ? "" : " class '" + cls + "'") +
+                                  " in '" + w.Current.Name + "'");
+                return 1;
+            }
             IntPtr ch = new IntPtr(c.Current.NativeWindowHandle);
             if (ch == IntPtr.Zero) { Console.WriteLine("control '" + ctl + "' has no window handle"); return 1; }
             System.Windows.Rect r = c.Current.BoundingRectangle;
@@ -234,6 +364,7 @@ class UiTool
 
         Console.WriteLine("usage: tray | invoke <name> | windows | dump <title> | close <title> | " +
                           "shot <title> <file.png> | click <title> <x> <y> | press <title> <control> | " +
+                          "popups [class] | expand <title> <control> <class> [close] | " +
                           "key <title> <key> | resize <title> <w> <h>");
         return 1;
     }
