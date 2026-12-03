@@ -19,7 +19,11 @@ struct Panel
     UINT32 w = 0, h = 0, refresh = 60;
     UINT32 rw = 0, rh = 0;
     long x = 0, y = 0;
-    wchar_t conn[16] = L"";       // "DP", "HDMI", "Virtual", ... straight from the path info
+    wchar_t conn[24] = L"";       // "DisplayPort", "HDMI", ... straight from the path info
+    // What the path is actually carrying, read from the OS per target: 8 or 10 bits per channel and
+    // RGB vs YCbCr. Neither is guessable from the cable, and the OS has an opinion worth showing.
+    UINT bits = 0;                // 0 = the OS had nothing to say
+    wchar_t enc[16] = L"";        // "RGB", "YCbCr 4:2:2", ...
     bool linklock = false;        // our own driver owns this target
     bool hasMode = false;
 };

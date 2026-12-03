@@ -755,6 +755,15 @@ static void DrawLinkPage(HDC dc)
         StringCchPrintfW(line, ARRAYSIZE(line), L"%s", p->conn[0] ? p->conn : L"unknown");
         y = DetailRow(dc, x, w, y, L"connected with", line);
     }
+    // What the cable is actually carrying. The OS is asked per target (lkctl display panels reads
+    // it), because neither the bit depth nor RGB-vs-YCbCr can be derived from the connector: the
+    // same DisplayPort plug runs 8-bit RGB or 10-bit YCbCr depending on what the driver negotiated.
+    if (p->bits > 0)
+    {
+        if (p->enc[0]) { StringCchPrintfW(line, ARRAYSIZE(line), L"%u-bit %s", p->bits, p->enc); }
+        else { StringCchPrintfW(line, ARRAYSIZE(line), L"%u-bit", p->bits); }
+        y = DetailRow(dc, x, w, y, L"colour", line);
+    }
 
     y += S(gUi, 4);
     if (p->linklock)
@@ -994,12 +1003,296 @@ static void DrawTabs(HDC dc)
     }
 }
 
+// -------------------------------------------------------------- flat controls
+//
+// comctl32 keeps the face of a BUTTON to itself: on a dark window the push buttons still come out as
+// raised grey slabs and the check box as a white square with a black frame, which is the one part of
+// this window that reads as Windows 95. Handing the painting over with BS_OWNERDRAW takes it back:
+// the face below comes from the same palette as the cards (one flat rounded field, one hairline, no
+// bevel, no shadow) and the accent marks the action the page is mostly about.
+//
+// The button manager reports pressed, focused and disabled in the draw item, but never "the pointer
+// is over this one". The tiles in the canvas get their hover ring from the window's own WM_MOUSEMOVE;
+// a real control receives that message itself instead, so each of these controls is watched from a
+// subclass. The state lives in this table rather than in the window: the classic GWLP_WNDPROC swap
+// also has to keep the previous procedure somewhere, and one array keeps the pair together and says
+// what runs out. Six controls take it today - three buttons and the check box on the link page, two
+// buttons on the virtual displays page.
+
+struct FlatCtrl
+{
+    HWND    hwnd;
+    WNDPROC prev;   // the BUTTON class procedure this one sits in front of
+    int     hot;    // pointer over it
+    int     down;   // mouse button held on it
+    int     check;  // the tick: the class keeps none for BS_OWNERDRAW, see BM_SETCHECK below
+};
+static FlatCtrl gFlat[8];
+static int gFlatN = 0;
+
+static FlatCtrl* FlatOf(HWND c)
+{
+    for (int i = 0; i < gFlatN; i++) { if (gFlat[i].hwnd == c) { return &gFlat[i]; } }
+    return nullptr;
+}
+
+// The two colours a filled control can carry its text in are the palette's ink and the window colour
+// behind it; whichever reads better on that surface wins. On an accent-filled button that is off-white
+// on a dark machine and near-black on a light one, with no second table of values to keep in step.
+static COLORREF InkOn(COLORREF surface)
+{
+    return (Contrast(gPal.ink, surface) >= Contrast(gPal.bg, surface)) ? gPal.ink : gPal.bg;
+}
+
+// An owner-drawn control covers a rectangle and paints a rounded face inside it, so the four corners
+// have to be put back in the colour the page drew there. The mapping has to follow the layout: a
+// control that moves to another surface shows up as pale notches at its corners.
+static COLORREF SurfaceBehind(int id)
+{
+    // The three action buttons on the link page sit inside the details card; everything else sits on
+    // the window itself.
+    return (id == IDC_BTN_LINK || id == IDC_BTN_UNLINK || id == IDC_BTN_UNLINKALL) ? gPal.panel
+                                                                                  : gPal.bg;
+}
+
+static void PaintBehind(HDC dc, const RECT& r, int id)
+{
+    HBRUSH b = CreateSolidBrush(SurfaceBehind(id));
+    FillRect(dc, &r, b);
+    DeleteObject(b);
+}
+
+static void ToggleCheck(HWND c)
+{
+    Button_SetCheck(c, (Button_GetCheck(c) == BST_CHECKED) ? BST_UNCHECKED : BST_CHECKED);
+}
+
+static LRESULT CALLBACK FlatCtrlProc(HWND c, UINT m, WPARAM wp, LPARAM lp)
+{
+    FlatCtrl* f = FlatOf(c);
+    WNDPROC prev = (f != nullptr) ? f->prev : DefWindowProcW;
+    switch (m)
+    {
+    case WM_MOUSEMOVE:
+        if (f != nullptr && !f->hot)
+        {
+            f->hot = 1;
+            TRACKMOUSEEVENT tme = {};
+            tme.cbSize = sizeof(tme);
+            tme.dwFlags = TME_LEAVE;
+            tme.hwndTrack = c;
+            TrackMouseEvent(&tme);
+            InvalidateRect(c, nullptr, FALSE);
+        }
+        break;
+
+    case WM_MOUSELEAVE:
+        if (f != nullptr) { f->hot = 0; f->down = 0; InvalidateRect(c, nullptr, FALSE); }
+        break;
+
+    case WM_LBUTTONDOWN:
+        if (f != nullptr) { f->down = 1; InvalidateRect(c, nullptr, FALSE); }
+        break;
+
+    case WM_LBUTTONUP:
+        if (f != nullptr) { f->down = 0; InvalidateRect(c, nullptr, FALSE); }
+        // BS_OWNERDRAW lives in the same four bits of the style as BS_AUTOCHECKBOX, so taking over the
+        // painting took the automatic tick with it: the class now only reports the click. It is flipped
+        // here, before the class sends BN_CLICKED, which is the message the page reads the state from.
+        if (GetDlgCtrlID(c) == IDC_CHK_AUTOSTART)
+        {
+            RECT rc;
+            GetClientRect(c, &rc);
+            POINT pt = { (short)LOWORD(lp), (short)HIWORD(lp) };
+            if (PtInRect(&rc, pt)) { ToggleCheck(c); }
+        }
+        break;
+
+    case WM_CANCELMODE:
+        if (f != nullptr) { f->down = 0; InvalidateRect(c, nullptr, FALSE); }
+        break;
+
+    case WM_KEYDOWN:
+        // Space is the keyboard's click, and the class does not tick for that either.
+        if (wp == VK_SPACE && GetDlgCtrlID(c) == IDC_CHK_AUTOSTART) { ToggleCheck(c); }
+        break;
+
+    case WM_ENABLE:
+        // The face follows the state, and the button manager does not redraw an owner-drawn control
+        // when it is enabled or disabled - the --view window greys every control out.
+        InvalidateRect(c, nullptr, FALSE);
+        break;
+
+    case BM_SETCHECK:
+    {
+        // A check state belongs to the BS_CHECKBOX / BS_AUTOCHECKBOX styles, and BS_OWNERDRAW takes
+        // the same four bits of the style, so the class has nowhere to put this tick: it stores
+        // nothing and answers BM_GETCHECK "unchecked" forever. Measured on the --view window, where
+        // the logon entry is in the registry and the box still drew empty. The state lives in the
+        // slot instead. Layout() also sets the tick, and nothing asks an owner-drawn control to draw
+        // again after that, so this case has to ask for the paint itself.
+        if (f != nullptr) { f->check = (int)wp; }
+        InvalidateRect(c, nullptr, FALSE);
+        return 0;
+    }
+
+    case BM_GETCHECK:
+        // Every reader goes through here: the page's own click handler, and the painting above.
+        if (f == nullptr) { return CallWindowProcW(prev, c, m, wp, lp); }
+        return f->check;
+
+    case WM_NCDESTROY:
+        // Drop the slot before the old procedure sees the message, so a window that is rebuilt does
+        // not inherit a hover state and the table cannot fill up over the life of the process.
+        if (f != nullptr)
+        {
+            int i = (int)(f - gFlat);
+            for (int k = i; k + 1 < gFlatN; k++) { gFlat[k] = gFlat[k + 1]; }
+            gFlatN--;
+        }
+        break;
+    }
+    return CallWindowProcW(prev, c, m, wp, lp);
+}
+
+static void MakeFlatButton(HWND c)
+{
+    if (c == nullptr) { return; }
+    if (gFlatN >= (int)ARRAYSIZE(gFlat))
+    {
+        Log(L"flat controls: more than %d controls; this one keeps the classic face",
+            (int)ARRAYSIZE(gFlat));
+        return;
+    }
+    gFlat[gFlatN].hwnd = c;
+    gFlat[gFlatN].prev = (WNDPROC)SetWindowLongPtrW(c, GWLP_WNDPROC, (LONG_PTR)FlatCtrlProc);
+    gFlat[gFlatN].hot = 0;
+    gFlat[gFlatN].down = 0;
+    gFlatN++;
+}
+
+static bool FlatPressed(const DRAWITEMSTRUCT* dis, const FlatCtrl* f)
+{
+    if ((dis->itemState & ODS_DISABLED) != 0) { return false; }
+    // The button manager says ODS_SELECTED while its own capture runs; the subclass sees the same
+    // press a message earlier, which is what makes the face move with the click.
+    return ((dis->itemState & ODS_SELECTED) != 0) || (f != nullptr && f->down != 0);
+}
+
+// The face of a push button. Hover moves the fill a step towards the ink and pressing a step towards
+// the window - the same move in both palettes, so a light machine gets a darker button and a dark
+// machine a lighter one. The keyboard focus draws the hairline in the accent, which is how the tabs
+// say the same thing.
+static void DrawFlatButton(const DRAWITEMSTRUCT* dis)
+{
+    const FlatCtrl* f = FlatOf(dis->hwndItem);
+    const bool disabled = (dis->itemState & ODS_DISABLED) != 0;
+    const bool pressed = FlatPressed(dis, f);
+    const bool hot = !disabled && !pressed && (f != nullptr && f->hot != 0);
+    // The action of the page (turn LinkLock on, add a virtual display) wears the accent. Its opposite
+    // stays a step above the card it sits on, so the two are not one shape in two colours.
+    const bool primary = (dis->CtlID == IDC_BTN_LINK || dis->CtlID == IDC_ADD_VIRT);
+
+    HDC dc = dis->hDC;
+    PaintBehind(dc, dis->rcItem, dis->CtlID);
+    COLORREF fill = primary ? Accent() : gPal.tile;
+    COLORREF ink = primary ? InkOn(fill) : gPal.ink;
+    if (hot) { fill = Mix(fill, gPal.ink, primary ? 16 : 10); }
+    if (pressed) { fill = Mix(fill, gPal.bg, primary ? 24 : 40); }
+    COLORREF edge = primary ? Mix(fill, gPal.ink, 20) : gPal.panelEdge;
+    if (disabled) { fill = Mix(fill, gPal.bg, 34); edge = gPal.panelEdge; ink = Mix(ink, fill, 50); }
+    if (!disabled && (dis->itemState & ODS_FOCUS) != 0) { edge = Accent(); }
+    Rounded(dc, dis->rcItem, S(gUi, 5), fill, edge, S(gUi, 1));
+
+    HFONT font = (HFONT)SendMessageW(dis->hwndItem, WM_GETFONT, 0, 0);
+    if (font == nullptr) { font = gFont; }
+    wchar_t label[128] = L"";
+    GetWindowTextW(dis->hwndItem, label, (int)ARRAYSIZE(label));
+    int h = dis->rcItem.bottom - dis->rcItem.top;
+    int pad = S(gUi, 6);
+    Text(dc, dis->rcItem.left + pad, dis->rcItem.top + (h - TextHeight(dc, font)) / 2,
+         dis->rcItem.right - dis->rcItem.left - 2 * pad, font, ink, DT_CENTER | DT_SINGLELINE, label);
+}
+
+// The check box. comctl32 answers with a white square and a black frame on a dark window; this is a
+// rounded field of the window colour with one hairline, filled with the accent and carrying a check
+// when it is on - the same shape as the chips elsewhere on the page, so "on" is one look everywhere.
+
+static void DrawFlatCheck(const DRAWITEMSTRUCT* dis)
+{
+    const FlatCtrl* f = FlatOf(dis->hwndItem);
+    const RECT& r = dis->rcItem;
+    HDC dc = dis->hDC;
+    PaintBehind(dc, r, dis->CtlID);
+    const bool on = (SendMessageW(dis->hwndItem, BM_GETCHECK, 0, 0) == BST_CHECKED);
+    const bool disabled = (dis->itemState & ODS_DISABLED) != 0;
+    const bool pressed = FlatPressed(dis, f);
+    const bool hot = !disabled && !pressed && (f != nullptr && f->hot != 0);
+
+    int box = S(gUi, 18);
+    int top = r.top + ((r.bottom - r.top) - box) / 2;
+    RECT bx = { r.left, top, r.left + box, top + box };
+
+    COLORREF fill = on ? Accent() : Mix(gPal.bg, gPal.ink, 5);
+    // The mark sits on the fill and the word sits on the page, so they need two colours: one colour
+    // for both paints the label in the tick's colour and the word reads as a tinted label.
+    COLORREF tickInk = on ? InkOn(fill) : gPal.ink;
+    COLORREF ink = gPal.ink;
+    COLORREF edge = on ? Mix(fill, gPal.ink, 20) : gPal.edge;
+    if (hot) { fill = Mix(fill, gPal.ink, on ? 16 : 12); }
+    if (pressed) { fill = Mix(fill, gPal.bg, 24); }
+    if (disabled)
+    {
+        fill = Mix(fill, gPal.bg, 34); edge = gPal.panelEdge;
+        tickInk = Mix(tickInk, fill, 30); ink = Mix(ink, gPal.bg, 45);
+    }
+    if (!disabled && (dis->itemState & ODS_FOCUS) != 0) { edge = Accent(); }
+    Rounded(dc, bx, S(gUi, 4), fill, edge, S(gUi, 1));
+
+    if (on)
+    {
+        // A check rather than a filled square: three points of the box, joined with round ends so the
+        // corner of the tick does not spike at a small box or a small scale factor.
+        POINT mark[3] = {
+            { bx.left + box * 22 / 100, bx.top + box * 53 / 100 },
+            { bx.left + box * 42 / 100, bx.top + box * 72 / 100 },
+            { bx.left + box * 79 / 100, bx.top + box * 29 / 100 },
+        };
+        LOGBRUSH lb = {};
+        lb.lbStyle = BS_SOLID;
+        lb.lbColor = tickInk;
+        // The end cap and the join belong in dwStyle; a pen with no dash pattern passes a zero style
+        // block. A hand-written PENINFO here made ExtCreatePen fail, SelectObject(NULL) did nothing,
+        // and the tick was drawn by the DC's default pen: 1 pixel wide, black on the accent fill.
+        HPEN pen = ExtCreatePen(PS_GEOMETRIC | PS_SOLID | PS_ENDCAP_ROUND | PS_JOIN_ROUND,
+                                S(gUi, 2), &lb, 0, nullptr);
+        if (pen == nullptr) { pen = CreatePen(PS_SOLID, S(gUi, 2), tickInk); }
+        HPEN old = (HPEN)SelectObject(dc, pen);
+        Polyline(dc, mark, 3);
+        SelectObject(dc, old);
+        DeleteObject(pen);
+    }
+
+    HFONT font = (HFONT)SendMessageW(dis->hwndItem, WM_GETFONT, 0, 0);
+    if (font == nullptr) { font = gFont; }
+    wchar_t label[128] = L"";
+    GetWindowTextW(dis->hwndItem, label, (int)ARRAYSIZE(label));
+    int h = r.bottom - r.top;
+    int lx = r.left + box + S(gUi, 8);
+    Text(dc, lx, r.top + (h - TextHeight(dc, font)) / 2, r.right - lx, font, ink,
+         DT_LEFT | DT_SINGLELINE, label);
+}
+
 // -------------------------------------------------------------- controls
 
 static HWND MkButton(HWND parent, int id, const wchar_t* text)
 {
-    return CreateWindowExW(0, L"BUTTON", text, WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-                           0, 0, 0, 0, parent, (HMENU)(INT_PTR)id, g_hInst, nullptr);
+    // BS_OWNERDRAW, not BS_PUSHBUTTON: the face is drawn above, from the palette. The button manager
+    // still does the click, the keyboard and the notification - only the painting is ours.
+    HWND c = CreateWindowExW(0, L"BUTTON", text, WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
+                             0, 0, 0, 0, parent, (HMENU)(INT_PTR)id, g_hInst, nullptr);
+    MakeFlatButton(c);
+    return c;
 }
 
 static void CreateControls(HWND h)
@@ -1018,8 +1311,12 @@ static void CreateControls(HWND h)
     MkButton(h, IDC_BTN_LINK, L"Turn LinkLock on");
     MkButton(h, IDC_BTN_UNLINK, L"Turn LinkLock off");
     MkButton(h, IDC_BTN_UNLINKALL, L"Remove all virtual displays");
-    CreateWindowExW(0, L"BUTTON", L"Start with Windows", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
-                    0, 0, 0, 0, h, (HMENU)(INT_PTR)IDC_CHK_AUTOSTART, hi, nullptr);
+    // BS_OWNERDRAW with the checkbox style: the tick is kept by the subclass instead of the class,
+    // and the box is drawn from the palette instead of the white square comctl32 answers with.
+    HWND chk = CreateWindowExW(0, L"BUTTON", L"Start with Windows",
+                               WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX | BS_OWNERDRAW,
+                               0, 0, 0, 0, h, (HMENU)(INT_PTR)IDC_CHK_AUTOSTART, hi, nullptr);
+    MakeFlatButton(chk);
     // Virtual displays page
     CreateWindowExW(0, L"STATIC", L"Size", WS_CHILD | WS_VISIBLE, 0, 0, 0, 0, h,
                     (HMENU)(INT_PTR)IDC_LBL_RES, hi, nullptr);
@@ -1335,6 +1632,21 @@ static LRESULT CALLBACK UiProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             ReskinWindow(h);
         }
         return 0;
+
+    case WM_DRAWITEM:
+    {
+        // Every button in the window is owner-drawn, so this is where the two faces are chosen. The
+        // check box is named by id because the style's type bits went to BS_OWNERDRAW and no longer
+        // say what kind of control it is.
+        const DRAWITEMSTRUCT* dis = (const DRAWITEMSTRUCT*)lp;
+        if (dis->CtlType == ODT_BUTTON)
+        {
+            if (dis->CtlID == IDC_CHK_AUTOSTART) { DrawFlatCheck(dis); }
+            else { DrawFlatButton(dis); }
+            return TRUE;
+        }
+        break;
+    }
 
     case WM_CREATE:
         gUi = h;

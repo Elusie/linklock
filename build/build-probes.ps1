@@ -13,8 +13,8 @@ if ($null -eq $cl) {
 
 Push-Location $Root
 try {
-    foreach ($probe in 'ini_probe', 'raw_paths', 'dpi_probe') {
-        & cl /nologo /W3 /EHsc /std:c++17 /utf-8 /DUNICODE /D_UNICODE /Fo'out\' "tools\$probe.cpp" /Fe"out\$probe.exe" /link /SUBSYSTEM:CONSOLE user32.lib
+    foreach ($probe in 'ini_probe', 'raw_paths', 'dpi_probe', 'combo_probe', 'color_probe') {
+        & cl /nologo /W3 /EHsc /std:c++17 /utf-8 /DUNICODE /D_UNICODE /Fo'out\' "tools\$probe.cpp" /Fe"out\$probe.exe" /link /SUBSYSTEM:CONSOLE user32.lib gdi32.lib uxtheme.lib
         if ($LASTEXITCODE -ne 0) { throw "$probe compile failed" }
     }
     $W = "$env:SystemRoot\Microsoft.NET\Framework64\v4.0.30319"

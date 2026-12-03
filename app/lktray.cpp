@@ -262,6 +262,9 @@ UINT ReadPanels(Panel* out, UINT max)
                 FieldU(line, L"|h=", &rh);
                 p.rw = rw; p.rh = rh;
                 FieldStr(line, L"|conn=", p.conn, ARRAYSIZE(p.conn));
+                unsigned bits = 0;
+                if (FieldU(line, L"|bits=", &bits)) { p.bits = bits; }
+                FieldStr(line, L"|enc=", p.enc, ARRAYSIZE(p.enc));
             wchar_t owner[32] = L"";
                 FieldStr(line, L"|owner=", owner, ARRAYSIZE(owner));
                 p.linklock = (wcscmp(owner, L"linklock") == 0);

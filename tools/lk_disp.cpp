@@ -10,23 +10,58 @@
 #include <math.h>
 #include "../driver/include/lk_share.h"   // LK_EDID_BYTES, LK_NAME_CHARS: same contract as the driver
 
-// DisplayPort / HDMI / ... in the few characters a table has room for.
+// The cable, spelled out. The tray window shows this text as the answer to "how is this monitor
+// hooked up", and "DP" leaves half the answer to the reader. The table column is 24 wide, which
+// holds every name here.
 static const wchar_t* TechName(DISPLAYCONFIG_VIDEO_OUTPUT_TECHNOLOGY tech)
 {
     switch (tech)
     {
-    case DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EXTERNAL:   return L"DP";
-    case DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED:   return L"DP(embedded)";
-    case DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_USB_TUNNEL: return L"DP(usb)";
+    case DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EXTERNAL:   return L"DisplayPort";
+    case DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED:   return L"DisplayPort (built in)";
+    case DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_USB_TUNNEL: return L"DisplayPort over USB-C";
     case DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HDMI:                   return L"HDMI";
     case DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DVI:                    return L"DVI";
-    case DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HD15:                   return L"VGA";
+    case DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HD15:                   return L"VGA (analogue)";
     case DISPLAYCONFIG_OUTPUT_TECHNOLOGY_MIRACAST:               return L"Miracast";
     case DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_VIRTUAL:       return L"virtual";
-    case DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL:               return L"internal";
+    case DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL:               return L"built in";
     case DISPLAYCONFIG_OUTPUT_TECHNOLOGY_OTHER:                  return L"other";
     default:                                                     return L"unknown";
     }
+}
+
+// The colour format the path is actually carrying. Windows reports this per target, so it is the
+// only honest way to say 8-bit vs 10-bit and RGB vs YCbCr - neither is written anywhere readable.
+static const wchar_t* EncodingName(DISPLAYCONFIG_COLOR_ENCODING enc)
+{
+    switch (enc)
+    {
+    case DISPLAYCONFIG_COLOR_ENCODING_RGB:      return L"RGB";
+    case DISPLAYCONFIG_COLOR_ENCODING_YCBCR444: return L"YCbCr 4:4:4";
+    case DISPLAYCONFIG_COLOR_ENCODING_YCBCR422: return L"YCbCr 4:2:2";
+    case DISPLAYCONFIG_COLOR_ENCODING_YCBCR420: return L"YCbCr 4:2:0";
+    case DISPLAYCONFIG_COLOR_ENCODING_INTENSITY:return L"intensity";
+    default:                                    return L"unknown";
+    }
+}
+
+// bits/enc for one OS target. false when the OS has nothing to say, which the callers must show as
+// "unknown" rather than as a plausible 8-bit RGB.
+static bool AdvancedColor(LUID adapterId, UINT32 targetId, UINT* bits, const wchar_t** enc)
+{
+    DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO ci = {};
+    ci.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO;
+    ci.header.size = sizeof(ci);
+    // Both halves of the identity are required; a zero adapter id is refused with 87 and the answer
+    // looks like "this Windows has nothing to say".
+    ci.header.adapterId = adapterId;
+    ci.header.id = targetId;
+    if (DisplayConfigGetDeviceInfo(&ci.header) != ERROR_SUCCESS) { return false; }
+    if (ci.bitsPerColorChannel == 0) { return false; }
+    *bits = ci.bitsPerColorChannel;
+    *enc = EncodingName(ci.colorEncoding);
+    return true;
 }
 
 bool LkQueryTopo(UINT32 flags, LK_TOPO* topo)
@@ -1701,15 +1736,26 @@ static int CmdDisplayPanels(bool json)
         {
             // One line per display for the tray app to read. Names can contain spaces, so
             // the separator is '|' and nothing else is.
-            wprintf(L"t=%u|name=%s|mode=%s|x=%ld|y=%ld|w=%lu|h=%lu|conn=%s|owner=%s\n",
+            UINT bits = 0;
+            const wchar_t* enc = L"";
+            const bool colour = AdvancedColor(p.targetInfo.adapterId, p.targetInfo.id, &bits, &enc);
+            wprintf(L"t=%u|name=%s|mode=%s|x=%ld|y=%ld|w=%lu|h=%lu|conn=%s|owner=%s"
+                    L"|bits=%u|enc=%s\n",
                     p.targetInfo.id, name, mode, x, y, w, h,
-                    TechName(p.targetInfo.outputTechnology), owner);
+                    TechName(p.targetInfo.outputTechnology), owner,
+                    colour ? bits : 0, colour ? enc : L"");
             continue;
         }
 
-        wprintf(L"  t=%-4u %-24ls %-16ls at (%5ld,%5ld) %5lux%-5lu conn=%-24ls owner=%-9ls\n",
+        UINT bits = 0;
+        const wchar_t* enc = L"";
+        const bool colour = AdvancedColor(p.targetInfo.adapterId, p.targetInfo.id, &bits, &enc);
+        wchar_t colourText[48] = L"unknown";
+        if (colour) { StringCchPrintfW(colourText, ARRAYSIZE(colourText), L"%u-bit %s", bits, enc); }
+        wprintf(L"  t=%-4u %-24ls %-16ls at (%5ld,%5ld) %5lux%-5lu conn=%-24ls owner=%-9ls"
+                L" colour=%s\n",
                 p.targetInfo.id, name, mode, x, y, w, h,
-                TechName(p.targetInfo.outputTechnology), owner);
+                TechName(p.targetInfo.outputTechnology), owner, colourText);
     }
     LkFreeTopo(&topo);
     return 0;
