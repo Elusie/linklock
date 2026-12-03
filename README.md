@@ -1,11 +1,18 @@
 # LinkLock
 
+**Current release: alpha 0.1.0** - `dist\LinkLock-Setup-0.1.0-alpha.exe`
+(sha256 `E71DA972093942D918A2A85AB2C2FB0D1693F19D4CBE0F46F156EFB7F750C6FB`, and in CHANGELOG.md).
+*alpha* because the setup's install/uninstall round-trip and the window-driven link/unlink round-trips
+have never been run on a machine other than the one that built this one; everything else in the table
+below is verified here. The one version stamp is `app\version.h`, and `CHANGELOG.md` says what the
+release contains.
+
 Own code only: no third party virtual monitor driver, no Parsec, no USBMMID.
 Two parts, built by the same script:
 
 | part | what it is | status |
 |------|------------|--------|
-| `out\lkctl.exe` | command line tool: display repair now, virtual monitors, and the IOCTL client | built and verified on this machine, also against the running driver |
+| `out\lkctl.exe` | command line tool: display repair now, virtual monitors, and the IOCTL client | built and verified on this machine, also against the running driver; `lkctl version` says which release it is |
 | `out\lkidd.dll` + `lkidd.inf` | UMDF 2 / IddCx indirect display adapter: the monitors we ask for, in the sizes we ask for | **installed, signed and running** (UMDF 2.33, IddCx 1.10); the requested monitors appear in the OS topology and come back after the device node is re-created |
 | `out\lktray.exe` | the LinkLock window and the notification-area agent: one tile per display, turn LinkLock on per display, add LinkLock displays of your own size | built; the window is verified, the live link/unlink round-trips are verified from the CLI and once through the window |
 
@@ -138,9 +145,12 @@ is not trusted by the trust provider" - that is the expected answer for a test c
 broken package.
 
 `build-installer.ps1` runs Inno Setup's `ISCC.exe` over `installer\LinkLock.iss` and writes
-`dist\LinkLock-Setup-<version>.exe`; the setup itself is not signed. `MyAppVersion` in the .iss is
-kept equal to the version field of `DriverVer` in `driver\lkidd\lkidd.inf` (1.0.3.0 today) so the
-setup and the driver package agree. Things learned while getting it to compile:
+`dist\LinkLock-Setup-<version>-<channel>.exe`; the setup itself is not signed. `MyAppVersion` in the
+.iss is kept equal to the version field of `DriverVer` in `driver\lkidd\lkidd.inf` (three parts here,
+four there: `0.1.0` and `0.1.0.0` today) so the setup and the driver package agree. This ISCC knows no
+`VersionVersion`/`VersionCompany` directive, so `AppVersion` only fills `ProductVersion` in the setup's
+own version resource - the file version field stays empty and the number has to be read from the file
+name, the wizard or the programs inside. Things learned while getting it to compile:
 
 * Inno Setup 6 installs with `winget install --id JRSoftware.InnoSetup --exact`, but on this machine
   that reported success and left no `ISCC.exe` anywhere, not even an uninstall entry. The official

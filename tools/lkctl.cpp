@@ -22,6 +22,7 @@
 #include <string.h>
 
 #include "lk_share.h"
+#include "../app/version.h"   // the one version stamp of the whole product
 
 // Implemented in lk_disp.cpp: display topology verbs that work without our driver.
 int DispMain(int argc, wchar_t** argv);
@@ -618,10 +619,29 @@ static int CmdTargets(void)
     return 0;
 }
 
+// What release this is, and what the machine actually has. A version printed by the tool is the
+// only way to tell a stale C:\Program Files copy from the one that was just built, so all three
+// copies of the number are named here: the programs, the driver package and the setup wizard.
+static int CmdVersion(void)
+{
+    wprintf(L"LinkLock %s (%s)\n", LK_VERSION_TEXT_W, L"alpha");
+    wprintf(L"  product version  : %s\n", LK_VERSION_TEXT_W);
+    wprintf(L"  release level    : %s\n", L"alpha");
+    wprintf(L"  built            : %hs %hs\n", __DATE__, __TIME__);
+    wprintf(L"  driver package   : DriverVer ,%hs  (driver\\lkidd\\lkidd.inf, must match)\n",
+            LK_DRIVER_VERSION);
+    wprintf(L"  setup wizard     : MyAppVersion %hs  (installer\\LinkLock.iss, must match)\n",
+            LK_VERSION_STRING);
+    wprintf(L"what the machine reports:\n");
+    CmdPing();
+    return 0;
+}
+
 static int Usage(void)
 {
-    wprintf(L"LinkLock control tool\n\n");
+    wprintf(L"LinkLock %s control tool\n\n", LK_VERSION_TEXT_W);
     wprintf(L"  lkctl device add [--seconds N] [--persist]   create the adapter device\n");
+    wprintf(L"  lkctl version                    product version, build stamp, driver state\n");
     wprintf(L"  lkctl ping                       driver version and adapter state\n");
     wprintf(L"  lkctl set 1920x1080@60,...       request an exact monitor set\n");
     wprintf(L"  set <[N:]WxH@Hz[,...]>  (--mirror | --mirror-slots 0,1)  [--slot N] [--name TEXT[,..]] [--edid FILE[,..]]\n");
@@ -671,6 +691,10 @@ int wmain(int argc, wchar_t** argv)
         }
         wprintf(L"lkctl device add [--seconds N]\n");
         return 2;
+    }
+    if (wcscmp(verb, L"version") == 0)
+    {
+        return CmdVersion();
     }
     if (wcscmp(verb, L"ping") == 0)
     {

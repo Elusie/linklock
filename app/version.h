@@ -1,0 +1,37 @@
+// version.h -- LinkLock's ONE version stamp.
+//
+// Everything that says a version number reads it from here: lktray.exe (its file resource and the
+// window), lkctl.exe (the `version` verb and its file resource). Two places outside this file still
+// have to move with it, because they are read by other people's tools and cannot include a header:
+//
+//   driver\lkidd\lkidd.inf    DriverVer = <date>,LK_DRIVER_VERSION   (pnputil refuses a package
+//                                                                        whose number did not move)
+//   installer\LinkLock.iss    #define MyAppVersion LK_VERSION_STRING  (the wizard, Add/Remove
+//                                                                        Programs and the file name)
+//
+// Release level: alpha. The live round-trips on a working desktop (install/uninstall, link/unlink
+// through the window) have not been run on a second machine yet, which is what separates alpha from
+// beta - see README.md and HANDOFF.md.
+#ifndef LK_VERSION_H
+#define LK_VERSION_H
+
+#define LK_RELEASE_MAJOR  0
+#define LK_RELEASE_MINOR  1
+#define LK_RELEASE_PATCH  0
+#define LK_RELEASE_BUILD  0
+
+// Not to be confused with LK_VERSION_MAJOR/MINOR in driver\include\lk_share.h, which is the wire
+// protocol between lkctl/lktray and the driver and moves only when an IOCTL changes shape.
+//
+// "0.1.0" for the file resource and the installer; "0.1.0 alpha" wherever a human reads it.
+#define LK_VERSION_STRING      "0.1.0"
+#define LK_VERSION_LABEL_A     "0.1.0 alpha"
+#define LK_CHANNEL_A           "alpha"
+
+#define LK_VERSION_TEXT_W      L"0.1.0"
+#define LK_VERSION_LABEL_W     L"0.1.0 alpha"
+
+// What DriverVer says, kept here so `lkctl version` can point out a mismatch out loud.
+#define LK_DRIVER_VERSION      "0.1.0.0"
+
+#endif // LK_VERSION_H

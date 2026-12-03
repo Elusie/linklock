@@ -20,6 +20,7 @@
 #include <strsafe.h>
 #include <wchar.h>
 #include "lkui.h"
+#include "version.h"             // LK_VERSION_LABEL_W: the window says which release it is
 
 #pragma comment(lib, "comctl32.lib")
 
@@ -966,18 +967,38 @@ static void DrawBrand(HDC dc, const RECT& cl)
     HFONT old = (HFONT)SelectObject(dc, gFontBig);
     GetTextExtentPoint32W(dc, L"LinkLock", 8, &ts);
     SelectObject(dc, old);
-    int tx = mx - S(gUi, 10) - ts.cx;
+    // The version rides next to the name in the small face, so the window says out loud which
+    // release it is - the number a report about a bug has to quote. It is dropped before the name
+    // is: a clipped product name would be worse than a missing number.
+    static const wchar_t* kVer = LK_VERSION_LABEL_W;
+    SIZE vs = {};
+    old = (HFONT)SelectObject(dc, gFontSmall);
+    GetTextExtentPoint32W(dc, kVer, (int)wcslen(kVer), &vs);
+    SelectObject(dc, old);
+    int gap = S(gUi, 8);
+    int txBoth = mx - S(gUi, 10) - ts.cx - gap - vs.cx;
+    int txName = mx - S(gUi, 10) - ts.cx;
+    bool withVer = (txBoth > gTabRect[1].right + S(gUi, 24));
+    int tx = withVer ? txBoth : txName;
     static bool logged = false;
     if (!logged)
     {
         logged = true;
-        Log(L"brand: client=%dx%d mark=%d px at x=%d y=%d, text x=%d, tabs end=%d",
-            cl.right, cl.bottom, m, mx, my, tx, gTabRect[1].right);
+        Log(L"brand: client=%dx%d mark=%d px at x=%d y=%d, text x=%d (ver %d px), tabs end=%d",
+            cl.right, cl.bottom, m, mx, my, tx, vs.cx, gTabRect[1].right);
     }
-    if (tx > gTabRect[1].right + S(gUi, 24))
+    if (withVer || txName > gTabRect[1].right + S(gUi, 24))
     {
-        Text(dc, tx, gTabRect[0].top + S(gUi, 4), ts.cx + S(gUi, 4), gFontBig,
+        int ty = gTabRect[0].top + S(gUi, 4);
+        Text(dc, tx, ty, ts.cx + S(gUi, 4), gFontBig,
              gPal.ink, DT_LEFT | DT_SINGLELINE, L"LinkLock");
+        if (withVer)
+        {
+            // The two faces sit on one band: the small text is centred on the big text's height.
+            int hBig = TextHeight(dc, gFontBig), hSmall = TextHeight(dc, gFontSmall);
+            Text(dc, tx + ts.cx + gap, ty + (hBig - hSmall) / 2, vs.cx + S(gUi, 4), gFontSmall,
+                 gPal.muted, DT_LEFT | DT_SINGLELINE, kVer);
+        }
         gBrandLeft = tx;
     }
     else
@@ -1910,7 +1931,9 @@ void UiShow(void)
         RegisterClassExW(&wc);
 
         UINT dpi = GetDpiForSystem();
-        gUi = CreateWindowExW(0, kUiClass, g_view ? L"LinkLock - read-only" : L"LinkLock",
+        gUi = CreateWindowExW(0, kUiClass,
+                              g_view ? L"LinkLock " LK_VERSION_LABEL_W L" - read-only"
+                                     : L"LinkLock " LK_VERSION_LABEL_W,
                               WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
                               CW_USEDEFAULT, CW_USEDEFAULT,
                               MulDiv(1060, (int)dpi, 96), MulDiv(700, (int)dpi, 96),

@@ -146,12 +146,39 @@ Write-Host "== cl tools\lk_disp.cpp"
 & $clExe @toolFlags "/Fo$dispObj" (Join-Path $root 'tools\lk_disp.cpp')
 if ($LASTEXITCODE -ne 0) { throw "compile failed for tools\lk_disp.cpp (exit $LASTEXITCODE)" }
 
+# The version resource of lkctl.exe, so the tool carries the same 0.1.0 as the wizard and the
+# tray. rc.exe comes from the SDK bin (the MSVC bin has no resource compiler) and needs the SDK
+# include directories handed to it explicitly, because this script never enters a developer shell.
+$rcExe = Get-ChildItem (Join-Path $wdk 'bin') -Recurse -Filter rc.exe -ErrorAction SilentlyContinue |
+         Where-Object { $_.DirectoryName -like '*x64' } |
+         Sort-Object FullName -Descending | Select-Object -First 1
+$toolRes = $null
+if ($rcExe)
+{
+    $toolRes = Join-Path $obj 'lkctl.res'
+    Write-Host "== rc app\lkctl.rc -> lkctl.res"
+    & $rcExe.FullName /nologo /I (Join-Path $root 'app') `
+        /I (Join-Path $wdk "Include\$sdkVer\shared") `
+        /I (Join-Path $wdk "Include\$sdkVer\um") `
+        /I (Join-Path $wdk "Include\$sdkVer\ucrt") `
+        /fo $toolRes (Join-Path $root 'app\lkctl.rc')
+    if ($LASTEXITCODE -ne 0 -or -not (Test-Path $toolRes))
+    {
+        # Not fatal: an exe without a version resource still works, it just says nothing in
+        # Explorer. Say so loudly instead of letting it look like it was compiled in.
+        Write-Warning 'lkctl.rc did not compile - lkctl.exe gets no version resource'
+        $toolRes = $null
+    }
+}
+else { Write-Warning 'rc.exe not found under the WDK bin - lkctl.exe gets no version resource' }
+
 $toolLibs = @('swdevice.lib','setupapi.lib','onecoreuap.lib','uuid.lib','oldnames.lib',
               'libcpmt.lib','libvcruntime.lib','libucrt.lib','libcmt.lib')
 $toolTarget = Join-Path $out 'lkctl.exe'
 Write-Host "== link -> $toolTarget"
+$linkExtras = @(); if ($toolRes) { $linkExtras += $toolRes }
 & $linkExe /nologo /SUBSYSTEM:CONSOLE /MACHINE:X64 /NXCOMPAT /DYNAMICBASE /MANIFEST:NO `
-    /OPT:REF /OPT:ICF @libPaths "/OUT:$toolTarget" $toolObj $dispObj $toolLibs
+    /OPT:REF /OPT:ICF @libPaths "/OUT:$toolTarget" $toolObj $dispObj @linkExtras $toolLibs
 if ($LASTEXITCODE -ne 0) { throw "link failed for lkctl.exe (exit $LASTEXITCODE)" }
 
 # Stage the package: dll + inf (pnputil wants UTF-16 for the inf) + a copy of the inf source

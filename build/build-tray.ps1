@@ -20,7 +20,7 @@ try {
     # linked in, so lktray.exe carries the mark in Explorer and the window can wear it without the
     # .ico being present. make_logo.py is what writes that .ico (16..256).
     Write-Output '== rc app\linklock.rc'
-    & rc /nologo /fo out\linklock.res app\linklock.rc
+    & rc /nologo /I app /fo out\linklock.res app\linklock.rc
     if ($LASTEXITCODE -ne 0) { throw 'icon resource compile failed' }
 
     Write-Output '== cl app\lktray.cpp app\lkui.cpp'

@@ -25,6 +25,7 @@
 #include <io.h>           // _chsize_s for the ini rewrite
 #include <wchar.h>        // _wcsicmp for the WM_SETTINGCHANGE strings
 #include "lkui.h"          // Panel / Slot / Settings and the guard<->UI API
+#include "version.h"       // the one version stamp: shown in the menu and in the window title
 
 static const wchar_t* kWndClass = L"LinkLockTrayWnd";
 static const UINT     kTrayId = 0x4C4C;            // "LL"
@@ -628,7 +629,10 @@ const Panel* MirrorForMode(const Panel* panels, UINT count, UINT w, UINT h, long
 
 // Defined below; pairing goes through it as well, so the rule about whether a mirror may be moved
 // at all is asked in one place only.
-static void SnapMirror(UINT32 mirrorId, long x, long y, const wchar_t* why);
+static bool SnapMirror(UINT32 mirrorId, long x, long y, const wchar_t* why);
+
+// The other pairing route, clone-attach: only reached when the snap above refused to move anything.
+static bool PairPanel(UINT32 panelId, UINT32 mirrorId, const wchar_t* why);
 
 // The driver reports one line per slot; find the entry for a slot number. Slot numbers matter here
 // because a monitor's identity is keyed on its slot, so the code must be able to say "slot 4"
@@ -928,7 +932,12 @@ void EnsureMirrors(void)
             continue;
         }
 
-        SnapMirror(mine->id, p.x, p.y, L"pairing");
+        if (!SnapMirror(mine->id, p.x, p.y, L"pairing"))
+        {
+            // The mirror could not be slid onto the panel's rectangle without dragging the panel
+            // along, so ask the OS for the pair directly instead.
+            PairPanel(p.id, mine->id, L"pairing");
+        }
     }
 
     // Standalone displays get a free area of their own, in a row to the right of every physical
@@ -1029,7 +1038,7 @@ void EnsureMirrors(void)
 // place instead. The pair then reads as broken, the next tick repeats the move from the other
 // direction, and the panel walks back and forth across the desktop while its windows go with it. Only
 // a mirror that is already standing on some panel's rectangle may be moved between panels.
-static void SnapMirror(UINT32 mirrorId, long x, long y, const wchar_t* why)
+static bool SnapMirror(UINT32 mirrorId, long x, long y, const wchar_t* why)
 {
     Panel panels[24];
     UINT pc = ReadPanels(panels, ARRAYSIZE(panels));
@@ -1062,7 +1071,7 @@ static void SnapMirror(UINT32 mirrorId, long x, long y, const wchar_t* why)
                     L"the panel instead of pairing", note, why);
                 lstrcpynW(lastRefusal, note, ARRAYSIZE(lastRefusal));
             }
-            return;
+            return false;
         }
     }
 
@@ -1072,6 +1081,34 @@ static void SnapMirror(UINT32 mirrorId, long x, long y, const wchar_t* why)
     RunLkctl(args, nullptr, 0, &rc);
     Log(L"snap t=%u -> (%ld,%ld) [%s]: place -> %d", mirrorId, x, y, why, rc);
     if (rc == 0) { DoSync(why); }
+    return rc == 0;
+}
+
+// The other way to pair: clone-attach. `display pair` points the LinkLock path at the surface the
+// panel is already driven from, so no desktop rectangle is read, moved or swapped anywhere - which
+// is exactly the thing `display place` gets wrong when the mirror stands on empty desktop (Windows
+// then moves the PANEL to the mirror's old place and the windows go with it). Tried only when the
+// snap above was refused, so the older proven route stays the first choice.
+static bool PairPanel(UINT32 panelId, UINT32 mirrorId, const wchar_t* why)
+{
+    wchar_t args[96];
+    StringCchPrintfW(args, ARRAYSIZE(args), L"display pair %u %u", panelId, mirrorId);
+    int rc = 1;
+    RunLkctl(args, nullptr, 0, &rc);
+
+    // One note per situation: this runs from the guard's own rhythm, and a pairing Windows refuses
+    // would otherwise fill the log every few seconds.
+    static wchar_t lastNote[96] = L"";
+    wchar_t note[96];
+    StringCchPrintfW(note, ARRAYSIZE(note), L"t=%u onto panel t=%u [%s] -> %d",
+                     mirrorId, panelId, why, rc);
+    if (wcscmp(lastNote, note) != 0)
+    {
+        Log(L"pair %s", note);
+        lstrcpynW(lastNote, note, ARRAYSIZE(lastNote));
+    }
+    if (rc == 0) { DoSync(why); }
+    return rc == 0;
 }
 
 // The window asks a different question from the guard: not "which mirror could I move onto this
@@ -1494,7 +1531,10 @@ static void GuardTick(void)
                 m = MirrorForMode(panels, pc, want.w, want.h, want.x, want.y);
                 if (m == nullptr) { continue; }
             }
-            SnapMirror(m->id, want.x, want.y, L"pair came apart");
+            if (!SnapMirror(m->id, want.x, want.y, L"pair came apart"))
+            {
+                PairPanel(want.id, m->id, L"pair came apart");
+            }
             continue;
         }
 
@@ -1651,6 +1691,10 @@ static void RemoveTrayIcon(void)
 static void ShowMenu(void)
 {
     HMENU menu = CreatePopupMenu();
+    // The release the person is looking at, where they would look for it. Greyed and inert: a
+    // message box on this thread would stop the tray icon and the guard until it is dismissed.
+    AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, L"LinkLock " LK_VERSION_LABEL_W);
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, IDM_OPEN, L"Open LinkLock");
     AppendMenuW(menu, MF_STRING | (g_set.enabled ? MF_CHECKED : MF_UNCHECKED), IDM_ENABLED,
                 L"Use LinkLock displays");
@@ -1840,7 +1884,7 @@ int APIENTRY wWinMain(HINSTANCE, HINSTANCE, LPWSTR cmdLine, int)
     wc.lpszClassName = kWndClass;
     RegisterClassExW(&wc);
 
-    gWnd = CreateWindowExW(0, kWndClass, L"LinkLock", WS_OVERLAPPEDWINDOW,
+    gWnd = CreateWindowExW(0, kWndClass, L"LinkLock " LK_VERSION_LABEL_W, WS_OVERLAPPEDWINDOW,
                            0, 0, 0, 0, nullptr, nullptr, wc.hInstance, nullptr);
     if (gWnd == nullptr)
     {

@@ -1877,6 +1877,405 @@ static int CmdDisplayOff(UINT32 targetId)
     return 0;
 }
 
+// ---------------------------------------------------------------------------
+// pair: give a panel a LinkLock display by clone-attach, not by moving rectangles
+//
+// A clone pair is ONE source reached by TWO paths. So the pairing does not need a stored desktop
+// position written anywhere (which is what the 2026-12-02 pass thought it would need): the LinkLock
+// path is pointed at the source the panel is already driven from. No source rectangle is read and
+// none is moved, which is exactly what `display place` does wrong - place swaps two rectangles, and
+// because a mirror and a panel report the same target mode the OS moves the PHYSICAL panel.
+//
+// The panel's path goes first in the array. Windows gives the first path of a source the priority,
+// and the panel has to keep it: the whole point is that the panel keeps showing its own picture.
+// The mirror keeps its own target identity and its own target mode, so it stays recognisable as a
+// LinkLock monitor with its own scale bucket.
+//
+// Validate always runs first and changes nothing, so the OS's answer can be measured on a working
+// desktop without disturbing anybody.
+// ---------------------------------------------------------------------------
+static int CmdDisplayPair(UINT32 panelTargetId, UINT32 mirrorTargetId, bool validateOnly)
+{
+    LK_TOPO topo = {};
+    if (!LkQueryTopo(QDC_ONLY_ACTIVE_PATHS, &topo)) { return 1; }
+
+    int panelIdx = -1, mirrorIdx = -1;
+    for (UINT32 i = 0; i < topo.PathCount; i++)
+    {
+        if (topo.Paths[i].targetInfo.id == panelTargetId)  { panelIdx  = (int)i; }
+        if (topo.Paths[i].targetInfo.id == mirrorTargetId) { mirrorIdx = (int)i; }
+    }
+    if (panelIdx < 0 || mirrorIdx < 0 || panelIdx == mirrorIdx)
+    {
+        wprintf(L"pair needs two different ACTIVE displays: t=%u is %s, t=%u is %s\n",
+                panelTargetId, panelIdx  < 0 ? L"not in the active set" : L"in the active set",
+                mirrorTargetId, mirrorIdx < 0 ? L"not in the active set" : L"in the active set");
+        LkFreeTopo(&topo);
+        return 1;
+    }
+
+    wchar_t panelName[128] = L"?", mirrorName[128] = L"?";
+    LkTargetName(topo.Paths[panelIdx], panelName, ARRAYSIZE(panelName));
+    LkTargetName(topo.Paths[mirrorIdx], mirrorName, ARRAYSIZE(mirrorName));
+
+    const DISPLAYCONFIG_PATH_INFO& pp = topo.Paths[panelIdx];
+    const DISPLAYCONFIG_PATH_INFO& mp = topo.Paths[mirrorIdx];
+
+    if (pp.sourceInfo.id == mp.sourceInfo.id &&
+        pp.sourceInfo.adapterId.LowPart == mp.sourceInfo.adapterId.LowPart &&
+        pp.sourceInfo.adapterId.HighPart == mp.sourceInfo.adapterId.HighPart)
+    {
+        wprintf(L"t=%u (%s) already rides the surface of t=%u (%s): the pair exists\n",
+                mirrorTargetId, mirrorName, panelTargetId, panelName);
+        LkFreeTopo(&topo);
+        return 0;
+    }
+    if (pp.sourceInfo.modeInfoIdx >= topo.ModeCount ||
+        topo.Modes[pp.sourceInfo.modeInfoIdx].infoType != DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE)
+    {
+        wprintf(L"t=%u (%s) has no source surface: there is nothing to share with it\n",
+                panelTargetId, panelName);
+        LkFreeTopo(&topo);
+        return 1;
+    }
+
+    const DISPLAYCONFIG_SOURCE_MODE& surf = topo.Modes[pp.sourceInfo.modeInfoIdx].sourceMode;
+    wprintf(L"pairing t=%u (%s) onto the surface of t=%u (%s): source id %u at (%ld,%ld) %lux%lu\n",
+            mirrorTargetId, mirrorName, panelTargetId, panelName, pp.sourceInfo.id,
+            (LONG)surf.position.x, (LONG)surf.position.y,
+            (ULONG)surf.width, (ULONG)surf.height);
+
+    // Snapshot every other path's rectangle so the read-back can prove that the apply moved
+    // nothing but the pair. A clone set pins its rectangle, so anything else shifting is a bug.
+    struct Rect { UINT32 id; LONG x, y; };
+    Rect* before = new Rect[topo.PathCount];
+    UINT beforeCount = 0;
+    for (UINT32 i = 0; i < topo.PathCount; i++)
+    {
+        const DISPLAYCONFIG_PATH_INFO& p = topo.Paths[i];
+        if (p.sourceInfo.modeInfoIdx >= topo.ModeCount ||
+            topo.Modes[p.sourceInfo.modeInfoIdx].infoType != DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE)
+        {
+            continue;
+        }
+        const DISPLAYCONFIG_SOURCE_MODE& s = topo.Modes[p.sourceInfo.modeInfoIdx].sourceMode;
+        before[beforeCount++] = { p.targetInfo.id, (LONG)s.position.x, (LONG)s.position.y };
+    }
+
+    DISPLAYCONFIG_PATH_INFO* paths = new DISPLAYCONFIG_PATH_INFO[topo.PathCount];
+    DISPLAYCONFIG_MODE_INFO* modes = new DISPLAYCONFIG_MODE_INFO[topo.ModeCount];
+
+    UINT np = 0;
+    paths[np++] = topo.Paths[panelIdx];                  // first of the source: keeps priority
+    DISPLAYCONFIG_PATH_INFO clone = topo.Paths[mirrorIdx];
+    clone.sourceInfo = topo.Paths[panelIdx].sourceInfo;  // one surface, two paths
+    paths[np++] = clone;
+    for (UINT32 i = 0; i < topo.PathCount; i++)
+    {
+        if ((int)i == panelIdx || (int)i == mirrorIdx) { continue; }
+        paths[np++] = topo.Paths[i];
+    }
+    // The mode array is replayed verbatim. Re-packing it renumbers the indices under the remaining
+    // paths and that reads as a bad parameter; an entry nothing points at is allowed.
+    for (UINT32 i = 0; i < topo.ModeCount; i++) { modes[i] = topo.Modes[i]; }
+
+    LONG rc = Apply(topo.PathCount, paths, topo.ModeCount, modes,
+                    SDC_VALIDATE | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES,
+                    L"pair validate");
+    if (rc != ERROR_SUCCESS)
+    {
+        wprintf(L"the OS refuses this pairing (%ld). Nothing was changed: validate is free.\n", rc);
+        wprintf(L"t=%u keeps its own surface and t=%u keeps showing its own picture.\n",
+                mirrorTargetId, panelTargetId);
+        delete[] paths; delete[] modes; delete[] before;
+        LkFreeTopo(&topo);
+        return 1;
+    }
+    if (validateOnly)
+    {
+        wprintf(L"the OS ACCEPTS this pairing. --validate asked for the answer only, so nothing "
+                L"was applied.\n");
+        delete[] paths; delete[] modes; delete[] before;
+        LkFreeTopo(&topo);
+        return 0;
+    }
+
+    // No save yet: a pair that turns out wrong must not be written into the driver-store database,
+    // so persistence is a second call after the live pair has been read back.
+    rc = Apply(topo.PathCount, paths, topo.ModeCount, modes,
+               SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES,
+               L"pair apply");
+    if (rc != ERROR_SUCCESS)
+    {
+        wprintf(L"applying the pair failed: %ld\n", rc);
+        delete[] paths; delete[] modes; delete[] before;
+        LkFreeTopo(&topo);
+        return 1;
+    }
+
+    bool paired = false;
+    LK_TOPO after = {};
+    if (LkQueryTopo(QDC_ONLY_ACTIVE_PATHS, &after))
+    {
+        UINT32 srcPanel = 0, srcMirror = 0;
+        for (UINT32 i = 0; i < after.PathCount; i++)
+        {
+            const DISPLAYCONFIG_PATH_INFO& p = after.Paths[i];
+            if (p.targetInfo.id == panelTargetId)  { srcPanel  = p.sourceInfo.id; }
+            if (p.targetInfo.id == mirrorTargetId) { srcMirror = p.sourceInfo.id; }
+        }
+        paired = (srcPanel != 0 && srcPanel == srcMirror);
+        wprintf(L"after: t=%u source=%u, t=%u source=%u -> %s\n",
+                panelTargetId, srcPanel, mirrorTargetId, srcMirror,
+                paired ? L"ONE surface, the pair is live" : L"still two surfaces");
+
+        for (UINT32 b = 0; b < beforeCount; b++)
+        {
+            if (before[b].id == panelTargetId || before[b].id == mirrorTargetId) { continue; }
+            for (UINT32 i = 0; i < after.PathCount; i++)
+            {
+                const DISPLAYCONFIG_PATH_INFO& p = after.Paths[i];
+                if (p.targetInfo.id != before[b].id) { continue; }
+                if (p.sourceInfo.modeInfoIdx >= after.ModeCount ||
+                    after.Modes[p.sourceInfo.modeInfoIdx].infoType !=
+                        DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE)
+                {
+                    wprintf(L"  WARNING: display %u lost its source rectangle\n", p.targetInfo.id);
+                    break;
+                }
+                const DISPLAYCONFIG_SOURCE_MODE& s =
+                    after.Modes[p.sourceInfo.modeInfoIdx].sourceMode;
+                if ((LONG)s.position.x != before[b].x || (LONG)s.position.y != before[b].y)
+                {
+                    wprintf(L"  WARNING: display %u moved from (%ld,%ld) to (%ld,%ld)\n",
+                            p.targetInfo.id, before[b].x, before[b].y,
+                            (LONG)s.position.x, (LONG)s.position.y);
+                }
+                break;
+            }
+        }
+        LkFreeTopo(&after);
+    }
+
+    if (paired)
+    {
+        // Only persist a pair the OS confirmed, and say it when the save is refused: the pair is
+        // live either way, it just is not remembered for the next boot.
+        Apply(topo.PathCount, paths, topo.ModeCount, modes,
+              SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES |
+              SDC_SAVE_TO_DATABASE, L"pair save");
+    }
+
+    delete[] paths; delete[] modes; delete[] before;
+    LkFreeTopo(&topo);
+    return paired ? 0 : 1;
+}
+
+// ---------------------------------------------------------------------------
+// on: put a target back into the active set - the inverse of `display off`
+//
+// Until now the only way back from `display off` was `display fix`, which re-detects every path on
+// every adapter in the machine, and `display restore`, which replays the physical snapshot and
+// leaves our own monitor out. Both are bigger operations than the user asked for.
+//
+// The inactive path is taken from QDC_ALL_PATHS, where the OS keeps the paths it is not driving.
+// That query does NOT promise a mode: it reports only modes some display is showing right now, so
+// the idle path usually arrives with modeInfoIdx invalid. The target's own preferred mode (the
+// documented type 3 packet) fills the gap. The source rectangle is made exactly as large as that
+// mode, because a path whose rectangle and mode disagree is refused outright - and poisons every
+// later apply of the same topology.
+//
+// A target on somebody else's adapter needs --allow-foreign: turning on a stranger's virtual
+// output (a Parsec adapter has hundreds of them) is not what a user means by `display on`.
+// ---------------------------------------------------------------------------
+static bool LkPreferredTargetMode(LUID adapter, UINT32 targetId, DISPLAYCONFIG_TARGET_MODE* out)
+{
+    DISPLAYCONFIG_TARGET_PREFERRED_MODE q = {};   // the header, a width/height and the mode
+    q.header.type   = (DISPLAYCONFIG_DEVICE_INFO_TYPE)DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_PREFERRED_MODE;
+    q.header.size   = sizeof(q);
+    q.header.adapterId = adapter;      // header.id alone is not an identity: 87 without this
+    q.header.id     = targetId;
+    LONG rc = DisplayConfigGetDeviceInfo(&q.header);
+    if (rc != ERROR_SUCCESS)
+    {
+        wprintf(L"  preferred mode of t=%u -> %ld\n", targetId, rc);
+        return false;
+    }
+    *out = q.targetMode;
+    return true;
+}
+
+static int CmdDisplayOn(UINT32 targetId, bool validateOnly, bool allowForeign)
+{
+    LK_TOPO active = {};
+    if (!LkQueryTopo(QDC_ONLY_ACTIVE_PATHS, &active)) { return 1; }
+    for (UINT32 i = 0; i < active.PathCount; i++)
+    {
+        if (active.Paths[i].targetInfo.id == targetId)
+        {
+            wchar_t name[128] = L"?";
+            LkTargetName(active.Paths[i], name, ARRAYSIZE(name));
+            wprintf(L"display %u (%s) is already active\n", targetId, name);
+            LkFreeTopo(&active);
+            return 0;
+        }
+    }
+
+    LK_TOPO all = {};
+    if (!LkQueryTopo(QDC_ALL_PATHS, &all)) { LkFreeTopo(&active); return 1; }
+
+    int pick = -1;
+    for (UINT32 i = 0; i < all.PathCount; i++)
+    {
+        if (all.Paths[i].targetInfo.id != targetId) { continue; }
+        if (all.Paths[i].sourceInfo.id == 0) { continue; }
+        pick = (int)i;
+        break;
+    }
+    if (pick < 0)
+    {
+        wprintf(L"the OS has no path for display %u at all: it is not a target this machine "
+                L"knows, so there is nothing to turn on\n", targetId);
+        LkFreeTopo(&active); LkFreeTopo(&all);
+        return 1;
+    }
+
+    const DISPLAYCONFIG_PATH_INFO& want = all.Paths[pick];
+    wchar_t name[128] = L"?", adapter[128] = L"?";
+    LkTargetName(want, name, ARRAYSIZE(name));
+    LkSourceName(want, adapter, ARRAYSIZE(adapter));
+    if (!allowForeign && wcsstr(adapter, L"LinkLock") == nullptr)
+    {
+        wprintf(L"display %u (%s) sits on the adapter '%s', which is not LinkLock's own. "
+                L"Use --allow-foreign if that is really what you mean.\n",
+                targetId, name, adapter);
+        LkFreeTopo(&active); LkFreeTopo(&all);
+        return 1;
+    }
+
+    // The mode: whatever the OS already had for that path, otherwise the target's own preference.
+    DISPLAYCONFIG_TARGET_MODE mode = {};
+    bool haveMode = false;
+    if (want.targetInfo.modeInfoIdx < all.ModeCount &&
+        all.Modes[want.targetInfo.modeInfoIdx].infoType == DISPLAYCONFIG_MODE_INFO_TYPE_TARGET)
+    {
+        mode = all.Modes[want.targetInfo.modeInfoIdx].targetMode;
+        haveMode = (mode.targetVideoSignalInfo.activeSize.cx != 0 &&
+                    mode.targetVideoSignalInfo.activeSize.cy != 0);
+    }
+    if (!haveMode &&
+        LkPreferredTargetMode(want.targetInfo.adapterId, targetId, &mode))
+    {
+        haveMode = (mode.targetVideoSignalInfo.activeSize.cx != 0 &&
+                    mode.targetVideoSignalInfo.activeSize.cy != 0);
+    }
+    if (!haveMode)
+    {
+        wprintf(L"display %u (%s) has no mode to be driven at: the OS will not say what it can "
+                L"show, so turning it on would be a guess\n", targetId, name);
+        LkFreeTopo(&active); LkFreeTopo(&all);
+        return 1;
+    }
+
+    UINT32 mw = mode.targetVideoSignalInfo.activeSize.cx;
+    UINT32 mh = mode.targetVideoSignalInfo.activeSize.cy;
+
+    // A place of its own, to the right of everything that is on the desktop today. Placing it on
+    // top of a live display would start a rectangle argument with the OS, and the point of this
+    // verb is to add a display, not to rearrange the ones that work.
+    LONG right = 0;
+    for (UINT32 i = 0; i < active.PathCount; i++)
+    {
+        const DISPLAYCONFIG_PATH_INFO& p = active.Paths[i];
+        if (p.sourceInfo.modeInfoIdx >= active.ModeCount ||
+            active.Modes[p.sourceInfo.modeInfoIdx].infoType != DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE)
+        {
+            continue;
+        }
+        const DISPLAYCONFIG_SOURCE_MODE& s = active.Modes[p.sourceInfo.modeInfoIdx].sourceMode;
+        LONG edge = (LONG)s.position.x + (LONG)s.width;
+        if (edge > right) { right = edge; }
+    }
+
+    wprintf(L"turning display %u (%s) on at %ux%u, placed at (%ld,0), adapter '%s'\n",
+            targetId, name, mw, mh, right, adapter);
+
+    // active paths verbatim, then the revived one with two new mode entries appended.
+    UINT32 pc = active.PathCount + 1;
+    UINT32 mc = active.ModeCount + 2;
+    DISPLAYCONFIG_PATH_INFO* paths = new DISPLAYCONFIG_PATH_INFO[pc];
+    DISPLAYCONFIG_MODE_INFO* modes = new DISPLAYCONFIG_MODE_INFO[mc];
+    for (UINT32 i = 0; i < active.PathCount; i++) { paths[i] = active.Paths[i]; }
+    for (UINT32 i = 0; i < active.ModeCount; i++) { modes[i] = active.Modes[i]; }
+
+    UINT32 tgtIdx = active.ModeCount;
+    UINT32 srcIdx = active.ModeCount + 1;
+    modes[tgtIdx] = {};
+    modes[tgtIdx].infoType   = DISPLAYCONFIG_MODE_INFO_TYPE_TARGET;
+    modes[tgtIdx].adapterId  = want.targetInfo.adapterId;
+    modes[tgtIdx].id         = want.targetInfo.id;   // MODE_INFO has one `id`: the target here
+    modes[tgtIdx].targetMode = mode;
+
+    modes[srcIdx] = {};
+    modes[srcIdx].infoType = DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE;
+    modes[srcIdx].adapterId = want.sourceInfo.adapterId;
+    modes[srcIdx].id        = want.sourceInfo.id;    // and the source id for a source entry
+    modes[srcIdx].sourceMode.position.x = right;
+    modes[srcIdx].sourceMode.position.y = 0;
+    // The rectangle is exactly the mode: disagreeing sizes are the 87 that poisons an apply.
+    modes[srcIdx].sourceMode.width  = (UINT16)mw;
+    modes[srcIdx].sourceMode.height = (UINT16)mh;
+
+    DISPLAYCONFIG_PATH_INFO revived = want;
+    revived.flags |= DISPLAYCONFIG_PATH_ACTIVE;
+    revived.targetInfo.modeInfoIdx = tgtIdx;
+    revived.sourceInfo.modeInfoIdx = srcIdx;
+    paths[active.PathCount] = revived;
+
+    LONG rc = Apply(pc, paths, mc, modes,
+                    SDC_VALIDATE | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES,
+                    L"turn on validate");
+    if (rc != ERROR_SUCCESS)
+    {
+        wprintf(L"the OS refuses to bring display %u back (%ld). Nothing changed.\n", targetId, rc);
+        wprintf(L"For a whole-desktop re-detect instead, use: lkctl display fix\n");
+        delete[] paths; delete[] modes;
+        LkFreeTopo(&active); LkFreeTopo(&all);
+        return 1;
+    }
+    if (validateOnly)
+    {
+        wprintf(L"the OS ACCEPTS turning display %u on. --validate applied nothing.\n", targetId);
+        delete[] paths; delete[] modes;
+        LkFreeTopo(&active); LkFreeTopo(&all);
+        return 0;
+    }
+
+    // Deliberately no SDC_SAVE_TO_DATABASE: this verb brings back one display for this session.
+    // What LinkLock's own monitors persist is the driver's business (HKLM\SOFTWARE\LinkLock), and
+    // writing someone else's path into the driver-store database is not ours to do.
+    rc = Apply(pc, paths, mc, modes,
+               SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES,
+               L"turn on apply");
+
+    bool back = false;
+    LK_TOPO after = {};
+    if (LkQueryTopo(QDC_ONLY_ACTIVE_PATHS, &after))
+    {
+        for (UINT32 i = 0; i < after.PathCount; i++)
+        {
+            if (after.Paths[i].targetInfo.id == targetId) { back = true; }
+        }
+        wprintf(L"display %u %s in the active set (%u path(s) active)\n",
+                targetId, back ? L"is" : L"is NOT", after.PathCount);
+        LkFreeTopo(&after);
+    }
+
+    delete[] paths; delete[] modes;
+    LkFreeTopo(&active); LkFreeTopo(&all);
+    return back ? 0 : 1;
+}
+
 // The panels on this machine power down after five minutes without input. That takes the desktop
 // away in the middle of a topology test - and a display that is asleep reports its path
 // differently, so results stop meaning anything. Two documented mechanisms, used together:
@@ -2025,6 +2424,15 @@ int DispMain(int argc, wchar_t** argv)
         wprintf(L"                                        lists. A new LinkLock display arrives in\n");
         wprintf(L"                                        800x600 and only opens its scale ladder once\n");
         wprintf(L"                                        it is in the mode it was asked for.\n");
+        wprintf(L"  lkctl display pair <panelT> <mirrorT> [--validate]\n");
+        wprintf(L"                                        drive the LinkLock monitor from the panel's\n");
+        wprintf(L"                                        own surface: a real clone pair, with no\n");
+        wprintf(L"                                        desktop rectangle moved anywhere. --validate\n");
+        wprintf(L"                                        only asks the OS whether it accepts it.\n");
+        wprintf(L"  lkctl display on <targetId> [--validate] [--allow-foreign]\n");
+        wprintf(L"                                        put a display back in the active set: the\n");
+        wprintf(L"                                        inverse of `display off`, without the full\n");
+        wprintf(L"                                        re-detect that `display fix` does.\n");
         wprintf(L"  lkctl display fix                       re-detect after a bad wake\n");
         wprintf(L"  lkctl display apply 1920x1080@60 [--target N] [--keep-seconds N]\n");
         wprintf(L"  lkctl display save | restore            snapshot of the active topology\n");
@@ -2109,6 +2517,35 @@ int DispMain(int argc, wchar_t** argv)
             return 2;
         }
         return CmdDisplayOff((UINT32)_wtoi(argv[3]));
+    }
+    if (wcscmp(verb, L"pair") == 0)
+    {
+        if (argc < 5)
+        {
+            wprintf(L"lkctl display pair <panelTargetId> <mirrorTargetId> [--validate]\n");
+            return 2;
+        }
+        bool validateOnly = false;
+        for (int i = 5; i < argc; i++)
+        {
+            if (wcscmp(argv[i], L"--validate") == 0) { validateOnly = true; }
+        }
+        return CmdDisplayPair((UINT32)_wtoi(argv[3]), (UINT32)_wtoi(argv[4]), validateOnly);
+    }
+    if (wcscmp(verb, L"on") == 0)
+    {
+        if (argc < 4)
+        {
+            wprintf(L"lkctl display on <targetId> [--validate] [--allow-foreign]\n");
+            return 2;
+        }
+        bool validateOnly = false, allowForeign = false;
+        for (int i = 4; i < argc; i++)
+        {
+            if (wcscmp(argv[i], L"--validate") == 0)      { validateOnly = true; }
+            else if (wcscmp(argv[i], L"--allow-foreign") == 0) { allowForeign = true; }
+        }
+        return CmdDisplayOn((UINT32)_wtoi(argv[3]), validateOnly, allowForeign);
     }
     if (wcscmp(verb, L"scale") == 0)
     {

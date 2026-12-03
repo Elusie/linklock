@@ -13,8 +13,11 @@
 
 #define MyAppName      "LinkLock"
 ; MyAppVersion is the driver's version: keep it equal to DriverVer's version field in
-; driver\lkidd\lkidd.inf (currently 1.0.3.0), so the setup says the same thing as the package.
-#define MyAppVersion   "1.0.3.0"
+; driver\lkidd\lkidd.inf (currently 0.1.0.0, four parts there and three here), so the setup says
+; the same thing as the package. The release level is the channel: alpha means the install and
+; uninstall round-trips have not been run on a machine other than the one that built it.
+#define MyAppVersion   "0.1.0"
+#define MyAppChannel   "alpha"
 #define MyAppPublisher "LinkLock"
 #define MyAppURL       "https://github.com/Elusie/linklock"
 
@@ -33,19 +36,24 @@ DefaultDirName={autopf}\{#MyAppName}
 DefaultGroupName={#MyAppName}
 DisableProgramGroupPage=yes
 UninstallDisplayIcon={app}\lktray.exe
-UninstallDisplayName={#MyAppName}
+UninstallDisplayName={#MyAppName} {#MyAppVersion} {#MyAppChannel}
 ; the driver is UMDF 2 against IddCx 1.10, which is inbox from Windows 10 2004 (build 19041)
 MinVersion=10.0.19041
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 PrivilegesRequired=admin
 OutputDir=..\dist
-OutputBaseFilename=LinkLock-Setup-{#MyAppVersion}
+OutputBaseFilename=LinkLock-Setup-{#MyAppVersion}-{#MyAppChannel}
 SetupIconFile=..\out\linklock.ico
 Compression=lzma2/ultra64
 SolidCompression=yes
 WizardStyle=modern
-; the setup's own version resource is filled from AppName/AppVersion
+; The setup's OWN version resource: AppVersion is what lands in ProductVersion, and this ISCC
+; (6.7.3) knows no VersionVersion/VersionDescription/VersionCompany directive, so the file
+; version field stays empty by construction. The number a report has to quote is therefore in the
+; file NAME (LinkLock-Setup-0.1.0-alpha.exe), in the wizard title, and in the resources of the
+; programs inside: lktray.exe and lkctl.exe both say "0.1.0 alpha", and `lkctl version` prints it.
+; AppPublisher is what fills CompanyName.
 ; the setup itself is not signed with anything: see README.md about the test certificate
 SignedUninstaller=no
 
@@ -123,6 +131,10 @@ begin
   Memo.Lines.Text :=
     'LinkLock lägger till en egen virtuell skärmenhet, LinkLock Virtual Display Adapter, och ' +
     'ett program i meddelandefältet. Installationen kräver administratör.' + #13#10#13#10 +
+    'DETTA ÄR EN ALFAVERSION' + #13#10 +
+    'Den här utgåvan har inte provkörts på någon annan dator än den där den byggdes. Den som ' +
+    'installerar bör ha en extra skärm och kunna starta om datorn, och räkna med att skärmarna ' +
+    'släcks och tänds under installationen.' + #13#10#13#10 +
     'CERTIFIKATET' + #13#10 +
     'Windows laddar bara en drivrutin som är signerad. Paketet är därför signat med LinkLocks ' +
     'eget självsignerade testcertifikat, och under installationen läggs certifikatet in i ' +

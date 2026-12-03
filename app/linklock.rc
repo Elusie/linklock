@@ -11,3 +11,38 @@
 
 1 ICON "linklock.ico"
 2 ICON "linklock-dark.ico"
+
+// The version stamp of lktray.exe: what Explorer's Properties page, Add/Remove Programs and
+// (Get-Item lktray.exe).VersionInfo answer. The numbers live in app\version.h, one place for the
+// whole product; the installer's MyAppVersion and the INF's DriverVer are the two copies that
+// cannot include a header and have to be bumped together with it.
+#include <winres.h>
+#include "version.h"
+
+VS_VERSION_INFO VERSIONINFO
+ FILEVERSION LK_RELEASE_MAJOR,LK_RELEASE_MINOR,LK_RELEASE_PATCH,LK_RELEASE_BUILD
+ PRODUCTVERSION LK_RELEASE_MAJOR,LK_RELEASE_MINOR,LK_RELEASE_PATCH,LK_RELEASE_BUILD
+ FILEFLAGSMASK 0x3fL
+ FILEFLAGS 0x0L
+ FILEOS 0x40004L
+ FILETYPE 0x1L
+ FILESUBTYPE 0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904b0"
+        BEGIN
+            VALUE "CompanyName",      "LinkLock"
+            VALUE "FileDescription",  "LinkLock virtual display guard"
+            VALUE "FileVersion",      LK_VERSION_LABEL_A
+            VALUE "InternalName",     "lktray"
+            VALUE "OriginalFilename", "lktray.exe"
+            VALUE "ProductName",      "LinkLock"
+            VALUE "ProductVersion",   LK_VERSION_LABEL_A
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END
