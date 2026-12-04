@@ -9,6 +9,7 @@
 #include <strsafe.h>
 #include <math.h>
 #include "lk_clone_core.h"            // lkctl display clone (0.2.0)
+#include "lk_layout_core.h"           // lkctl display layout (0.2.7)
 #include "../driver/include/lk_share.h"   // LK_EDID_BYTES, LK_NAME_CHARS: same contract as the driver
 
 // The cable, spelled out. The tray window shows this text as the answer to "how is this monitor
@@ -3556,6 +3557,14 @@ int DispMain(int argc, wchar_t** argv)
         wprintf(L"  lkctl display fix                       re-detect after a bad wake\n");
         wprintf(L"  lkctl display apply 1920x1080@60 [--target N] [--keep-seconds N]\n");
         wprintf(L"  lkctl display save | restore            snapshot of the active topology\n");
+        wprintf(L"  lkctl display layout show               the connected monitors and their set key\n");
+        wprintf(L"  lkctl display layout tend <dir> <prevKey|-> [--record] [--enforce]\n");
+        wprintf(L"                                        the layout keeper: one layout per set of\n");
+        wprintf(L"                                        connected monitors, put back when Windows\n");
+        wprintf(L"                                        lays a known set out differently\n");
+        wprintf(L"  lkctl display layout rehearse <t> [t...]\n");
+        wprintf(L"                                        validate only: would Windows accept the\n");
+        wprintf(L"                                        layout without these monitors?\n");
         return 2;
     }
 
@@ -3757,6 +3766,37 @@ int DispMain(int argc, wchar_t** argv)
             return 2;
         }
         return CmdDisplayApply(mode, keep, targetId);
+    }
+    if (wcscmp(verb, L"layout") == 0)
+    {
+        const wchar_t* sub = (argc >= 4) ? argv[3] : L"show";
+        if (wcscmp(sub, L"show") == 0)
+        {
+            std::vector<std::wstring> set = lklayout::ConnectedSet();
+            wprintf(L"key=%08X\n", lklayout::KeyOf(set));
+            for (auto& m : set) { wprintf(L"  %s\n", m.c_str()); }
+            lklayout::Dump();
+            return 0;
+        }
+        if (wcscmp(sub, L"tend") == 0 && argc >= 6)
+        {
+            UINT32 prev = (wcscmp(argv[5], L"-") == 0) ? 0 : (UINT32)wcstoul(argv[5], nullptr, 16);
+            bool record = false, enforce = false;
+            for (int i = 6; i < argc; i++)
+            {
+                if (wcscmp(argv[i], L"--record") == 0) { record = true; }
+                if (wcscmp(argv[i], L"--enforce") == 0) { enforce = true; }
+            }
+            return lklayout::Tend(argv[4], prev, record, enforce);
+        }
+        if (wcscmp(sub, L"rehearse") == 0 && argc >= 5)
+        {
+            std::vector<UINT32> drop;
+            for (int i = 4; i < argc; i++) { drop.push_back((UINT32)wcstoul(argv[i], nullptr, 10)); }
+            return lklayout::Rehearse(drop);
+        }
+        wprintf(L"lkctl display layout show | tend <dir> <prevKey|-> [--record] [--enforce] | rehearse <t>...\n");
+        return 2;
     }
     if (wcscmp(verb, L"save") == 0)
     {

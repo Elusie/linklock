@@ -8,6 +8,39 @@ disagreeing precisely because someone had to edit both). The other number, `Driv
 number HAS moved takes the adapter down once, so an app-only release deliberately ships the driver
 package unchanged and `lkctl version` prints both numbers.
 
+## alpha 0.2.8 - the layout keeper: one linked monitor going off no longer scrambles the rest
+
+`dist\LinkLock-Setup-0.2.8-alpha.exe`. Driver package unchanged (`DriverVer 12/03/2026,0.2.0.0`):
+app and `lkctl` only.
+
+Report from the dev desktop (both Samsungs linked, a TV above them, a PVM switched off): switching
+the left Samsung off left Windows and LinkLock unable to settle on a layout. The right Samsung's
+LinkLock pair fell apart, the TV moved, and the PVM came back on. Every clone request after that ran
+inside the broken layout and was rejected: `panel t=37120 moved (1848,-2160) -> (-1992,-2160)`,
+`no shared source`.
+
+- **Why:** Windows keeps one layout per *set* of connected monitors. Switching a panel off makes a set
+  it has never seen (the LinkLock displays carry their own identities), and for an unknown set Windows
+  builds a default layout. That default extends every connected monitor, breaks clone pairs and moves
+  rectangles. This is also why a monitor you switched off comes back on when another one drops away.
+- **New: the layout keeper** (`lkctl display layout ...`, `tools\lk_layout_core.h`). The app remembers
+  your settled layout for every set of connected monitors it sees. When the set changes:
+  - **A set it remembers** (the panel woke up again): your layout for that set is put back if Windows
+    laid it out differently.
+  - **Monitors left and each was mirrored by a display that stayed** (a linked panel switched off):
+    the layout from before, minus the monitors that left, is applied. Every rectangle and every other
+    pair stays as it was, and monitors that were off stay off.
+  - **Anything else** (a new monitor, an unlinked one unplugged): Windows' layout stands, and is
+    remembered once it has settled.
+  Every apply is validated first and saved to Windows' own display database, so the next time the same
+  set appears Windows replays it by itself. A layout you set in Settings > Display is remembered once
+  nothing has changed for one pass; right after its own apply the keeper puts its layout back (at most
+  twice) if Windows re-lays the desktop again. Remembered layouts are kept in
+  `%LOCALAPPDATA%\LinkLock\layouts` and cleared at each start (adapter ids only hold for one boot).
+- Checked on the dev desktop without switching anything off: `lkctl display layout rehearse <t>`
+  (validate only) - Windows accepts the derived layout for either Samsung gone; the TV, which is not
+  mirrored, is correctly left to Windows.
+
 ## alpha 0.2.7 - licence and README wording
 
 `dist\LinkLock-Setup-0.2.7-alpha.exe`. Driver package unchanged (`DriverVer 12/03/2026,0.2.0.0`): no

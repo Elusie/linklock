@@ -1272,10 +1272,96 @@ static bool AdoptPairs(const Panel* panels, UINT pc, const UINT32* linked, int l
     return changed;
 }
 
+// ------------------------------------------------ the layout keeper (0.2.7)
+//
+// Windows keeps one layout per set of connected monitors and builds a default for a set it has not
+// seen: switching a linked panel off then dissolved the OTHER LinkLock pair, moved the TV and switched
+// the PVM the user had turned off back on (2026-12-04 19:32), and every clone request after that was
+// made inside the broken layout. `lkctl display layout tend` remembers the settled layout per set and,
+// when the set changes, puts back the remembered one - or the previous one minus the panels that left,
+// when each of those was mirrored by a display that stayed - saved to Windows' own database so the
+// next time Windows replays it itself. See tools\lk_layout_core.h.
+//
+// The app decides WHEN: the current layout is recorded only after a pass in which nothing changed and
+// not within 20 s of the keeper's own apply (Windows can re-lay the desktop once more right after a
+// plug; in that window the keeper puts its layout back, at most twice, instead of learning Windows').
+static UINT32 gLayoutKey = 0;               // the connected set seen at the last pass (0 = none yet)
+static ULONGLONG gLayoutAppliedAt = 0;      // tick of the keeper's last apply
+static int gLayoutEnforced = 0;             // re-applies since that apply
+static bool gLastPassQuiet = false;         // the previous pass changed nothing
+
+static void LayoutDir(wchar_t* out, size_t chars)
+{
+    StringCchPrintfW(out, chars, L"%s\\layouts", g_dataDir);
+}
+
+// Layout files are only good for one boot (adapter LUIDs, tagged target ids): start empty.
+static void ForgetLayouts(void)
+{
+    wchar_t dir[MAX_PATH], pat[MAX_PATH], f[MAX_PATH];
+    LayoutDir(dir, ARRAYSIZE(dir));
+    StringCchPrintfW(pat, ARRAYSIZE(pat), L"%s\\*.lay", dir);
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW(pat, &fd);
+    if (h == INVALID_HANDLE_VALUE) { return; }
+    do
+    {
+        StringCchPrintfW(f, ARRAYSIZE(f), L"%s\\%s", dir, fd.cFileName);
+        DeleteFileW(f);
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+}
+
+// Returns true when the keeper changed the desktop.
+static bool TendLayout(void)
+{
+    const ULONGLONG now = GetTickCount64();
+    const bool recent = (gLayoutAppliedAt != 0 && now - gLayoutAppliedAt < 20000);
+    const bool record = gLastPassQuiet && !recent;
+    const bool enforce = recent && gLayoutEnforced < 2;
+
+    wchar_t dir[MAX_PATH], prev[16], args[MAX_PATH + 96];
+    LayoutDir(dir, ARRAYSIZE(dir));
+    if (gLayoutKey != 0) { StringCchPrintfW(prev, ARRAYSIZE(prev), L"%08X", gLayoutKey); }
+    else { StringCchCopyW(prev, ARRAYSIZE(prev), L"-"); }
+    StringCchPrintfW(args, ARRAYSIZE(args), L"display layout tend \"%s\" %s%s%s", dir, prev,
+                     record ? L" --record" : L"", enforce ? L" --enforce" : L"");
+    wchar_t out[8192] = L"";
+    int rc = 1;
+    if (!RunLkctl(args, out, ARRAYSIZE(out), &rc)) { return false; }
+
+    const wchar_t* k = wcsstr(out, L"key=");
+    if (k == nullptr) { return false; }
+    const UINT32 key = (UINT32)wcstoul(k + 4, nullptr, 16);
+    const bool setChanged = (gLayoutKey != 0 && key != gLayoutKey);
+    const bool applied = (wcsstr(k, L" applied") != nullptr || wcsstr(k, L" derived") != nullptr);
+    const bool quietLine = (wcsstr(k, L" same") != nullptr) && !setChanged;
+    gLayoutKey = key;
+
+    if (applied)
+    {
+        if (enforce && !setChanged) { gLayoutEnforced++; }
+        else { gLayoutEnforced = 0; }
+        gLayoutAppliedAt = now;
+    }
+    if (!quietLine)
+    {
+        for (wchar_t* c = out; *c; c++) { if (*c == L'\r') { *c = L' '; } if (*c == L'\n') { *c = L'|'; } }
+        Log(L"layout: %s", out);
+    }
+    return applied;
+}
+
 // One pass of the engine. Runs on the engine thread only.
 static void Reconcile(const wchar_t* why)
 {
     bool anyChange = false;
+    {
+        EnterCriticalSection(&gState);
+        const bool on = g_set.enabled && !gQuit;
+        LeaveCriticalSection(&gState);
+        if (on && TendLayout()) { anyChange = true; }
+    }
     for (int round = 0; round < 3; round++)
     {
         // What is wanted, copied once so the window can change it while this pass runs.
@@ -1585,6 +1671,7 @@ static void Reconcile(const wchar_t* why)
         if (changed) { anyChange = true; }
         if (!again) { break; }
     }
+    gLastPassQuiet = !anyChange;
     PostTip(anyChange);
 }
 
@@ -2189,6 +2276,10 @@ int APIENTRY wWinMain(HINSTANCE, HINSTANCE, LPWSTR cmdLine, int)
         // cheapest guarantee - every creation path checks it - and SaveSettings refuses to write the
         // choice back, so the running agent's settings are untouched.
         g_set.enabled = false;
+    }
+    else
+    {
+        ForgetLayouts();     // remembered layouts hold for one boot only (tools\lk_layout_core.h)
     }
     Log(L"LinkLock " LK_VERSION_LABEL_W L" starting (enabled=%d, %d display(s) linked, %d virtual%s%s)",
         g_set.enabled ? 1 : 0, g_set.linkedCount, g_set.virtCount, background ? L", logon start" : L"",

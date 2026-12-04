@@ -17,7 +17,7 @@
 
 #define LK_RELEASE_MAJOR  0
 #define LK_RELEASE_MINOR  2
-#define LK_RELEASE_PATCH  7
+#define LK_RELEASE_PATCH  8
 #define LK_RELEASE_BUILD  0
 
 // Not to be confused with LK_VERSION_MAJOR/MINOR in driver\include\lk_share.h, which is the wire
@@ -27,15 +27,15 @@
 // They cannot be built from the macros (a wide string literal cannot be pasted onto a macro
 // expansion), so the check below makes forgetting one of them a compile error instead of a release
 // whose exe and wizard disagree - which is exactly how 0.1.1 shipped.
-#if (LK_RELEASE_MAJOR * 10000 + LK_RELEASE_MINOR * 100 + LK_RELEASE_PATCH) != 207
-#error "version.h: the number literals below are for 0.2.7 - move them together with the macros above"
+#if (LK_RELEASE_MAJOR * 10000 + LK_RELEASE_MINOR * 100 + LK_RELEASE_PATCH) != 208
+#error "version.h: the number literals below are for 0.2.8 - move them together with the macros above"
 #endif
-#define LK_VERSION_STRING      "0.2.7"
-#define LK_VERSION_LABEL_A     "0.2.7 alpha"
+#define LK_VERSION_STRING      "0.2.8"
+#define LK_VERSION_LABEL_A     "0.2.8 alpha"
 #define LK_CHANNEL_A           "alpha"
 
-#define LK_VERSION_TEXT_W      L"0.2.7"
-#define LK_VERSION_LABEL_W     L"0.2.7 alpha"
+#define LK_VERSION_TEXT_W      L"0.2.8"
+#define LK_VERSION_LABEL_W     L"0.2.8 alpha"
 
 // What DriverVer says, kept here so `lkctl version` can name the package this build expects. It is
 // deliberately NOT tied to the release number: 0.1.6 is app + tool only and ships the 0.1.5

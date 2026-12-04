@@ -3,7 +3,7 @@
 The design, the measurements and the history behind LinkLock, for people working on it. For what
 LinkLock is and how to install it, see the [README](../README.md).
 
-**Current release: alpha 0.2.6** - `dist\LinkLock-Setup-0.2.6-alpha.exe` (0.2.6: a standalone virtual display switched off outside LinkLock - e.g. by Parsec restoring its saved layout - is left off and logged instead of being switched back on; 0.2.5: standalone virtual displays keep the place you give them; no more blinking window). 0.2.0 made the first verified LinkLock (clone pair) the app asked for itself, 0.2.1 shipped it end to end, and 0.2.2 rebuilds the engine around it: every linked display owns a slot with a generated, saved EDID (see "Pairing memory and EDIDs" below), any number of same-size panels link independently, and Start with Windows starts the app hidden in the tray. Release notes in `CHANGELOG.md`; the sections further below that talk about 0.1.x are history.
+**Current release: alpha 0.2.8** - `dist\LinkLock-Setup-0.2.8-alpha.exe` (0.2.8: the layout keeper - one layout remembered per set of connected monitors, and switching a linked monitor off keeps the rest of the layout, including the other pairs and monitors that were off; 0.2.6: a standalone virtual display switched off outside LinkLock - e.g. by Parsec restoring its saved layout - is left off and logged instead of being switched back on; 0.2.5: standalone virtual displays keep the place you give them; no more blinking window). 0.2.0 made the first verified LinkLock (clone pair) the app asked for itself, 0.2.1 shipped it end to end, and 0.2.2 rebuilds the engine around it: every linked display owns a slot with a generated, saved EDID (see "Pairing memory and EDIDs" below), any number of same-size panels link independently, and Start with Windows starts the app hidden in the tray. Release notes in `CHANGELOG.md`; the sections further below that talk about 0.1.x are history.
 (sha256 `28E9B9E4EEC8FD60BEFC7E334DCC8E60299387F26B49EDBD6A3F90A3F4178CC5`, also in CHANGELOG.md).
 It carries the same driver package as 0.1.0 (`DriverVer 12/03/2026,0.1.0.1`): 0.1.1 changed the window
 and the guard, not `lkidd.dll`, and re-adding a driver package whose number HAS moved is what takes the
@@ -87,6 +87,15 @@ slot1=37123,3840,2160,60,60,34,0,13410000000,0F7B9E21|LS27D70xE
   crosswise), the slots swap owners instead of being fought over (0.2.3); only a display paired with
   nothing is taken out after three refused clones. `lktray.log` says each
   step.
+- The layout keeper (0.2.8) runs first in every pass: `lkctl display layout tend`. Windows keeps one
+  layout per set of connected monitors and builds a default (everything extended, pairs dissolved)
+  for a set it has not seen - which is what a linked panel switching off creates. The keeper remembers
+  the settled layout per set (by monitor device path, in `%LOCALAPPDATA%\LinkLock\layouts`, cleared at
+  each start), puts a remembered layout back when Windows lays a known set out differently, and when
+  monitors left that were each mirrored by a display that stayed, applies the previous layout minus
+  them. Applies are validated first and saved to Windows' database, so Windows replays them itself
+  the next time. `lkctl display layout show` prints what it sees; `layout rehearse <t>` asks Windows,
+  validate-only, whether it would accept the layout without that monitor.
 
 ## The LinkLock window (`lktray.exe`)
 

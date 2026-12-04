@@ -37,6 +37,8 @@ place on the desktop, so your windows stay exactly where they were.
   several with the same resolution.
 - **Remembers your setup** - each monitor gets its own virtual display with a generated, saved EDID,
   and gets the same one back every time.
+- **Keeps the rest of your layout** - when a linked monitor switches off, every other screen stays
+  where it was: other mirrors stay intact, and monitors you had switched off stay off.
 - **Extra virtual displays** - add up to four standalone virtual displays at the size, refresh rate
   and scaling you choose.
 - **Runs quietly** - optional start with Windows, hidden in the notification area, with a tooltip
