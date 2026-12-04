@@ -8,6 +8,38 @@ disagreeing precisely because someone had to edit both). The other number, `Driv
 number HAS moved takes the adapter down once, so an app-only release deliberately ships the driver
 package unchanged and `lkctl version` prints both numbers.
 
+## alpha 0.2.3 - accept the pair Windows makes
+
+`dist\LinkLock-Setup-0.2.3-alpha.exe`. Driver package unchanged (`DriverVer 12/03/2026,0.2.0.0`): app only.
+
+Report on 0.2.2: LinkLock on for both Samsungs, then one monitor's cable pulled - every virtual display
+was gone and the remaining screens were rearranged. The log showed the displays had been removed by
+LinkLock itself at 13:00:48, before the cable was pulled:
+
+- When LinkLock 2 arrived, Windows paired the two 3840x2160 Samsungs **crosswise** from its display
+  database (LinkLock 1 rode the right panel, LinkLock 2 the left). Both panels were mirrored and
+  protected.
+- The engine only accepted "panel X with its own slot". `lkctl display clone` answered "already shares
+  its source: paired" and changed nothing, the check failed, and after three rounds the engine called
+  it a refusal and **removed both displays**. With nothing holding the area, the cable pull let Windows
+  close the gap and rearrange the desktop.
+
+Fixed in `app\lktray.cpp`:
+
+- **The slot follows the pair** (`AdoptPairs`). When a linked panel is mirrored with another linked
+  slot's LinkLock display, the two slots swap owners in `[pairs]`. A slot keeps its mode, size and
+  EDID, so nothing is re-created and Windows' saved pairing is left alone.
+- **A pairing is never a reason to remove displays.** No clone is attempted for a panel that is
+  already mirrored with any LinkLock display, and a slot whose display mirrors some screen is never
+  taken out after failed attempts. Only a LinkLock display paired with nothing is removed.
+
+Window (`app\lkui.cpp`):
+
+- The status line named the wrong display ("LinkLock is on for Beyond TV"): it kept a pointer into the
+  panel list, which the refresh after the click had replaced. It now keeps a copy of the name and is
+  cleared when the set of displays changes.
+- The "LinkLock on" card cut its paragraph off at "Right now one is": its buffer was 220 characters.
+
 ## alpha 0.2.2 - LinkLocks that stay put, and a tray that behaves
 
 `dist\LinkLock-Setup-0.2.2-alpha.exe`. Driver package unchanged (`DriverVer 12/03/2026,0.2.0.0`): this

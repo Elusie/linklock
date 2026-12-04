@@ -3,7 +3,7 @@
 The design, the measurements and the history behind LinkLock, for people working on it. For what
 LinkLock is and how to install it, see the [README](../README.md).
 
-**Current release: alpha 0.2.2** - `dist\LinkLock-Setup-0.2.2-alpha.exe`. 0.2.0 made the first verified LinkLock (clone pair) the app asked for itself, 0.2.1 shipped it end to end, and 0.2.2 rebuilds the engine around it: every linked display owns a slot with a generated, saved EDID (see "Pairing memory and EDIDs" below), any number of same-size panels link independently, and Start with Windows starts the app hidden in the tray. Release notes in `CHANGELOG.md`; the sections further below that talk about 0.1.x are history.
+**Current release: alpha 0.2.3** - `dist\LinkLock-Setup-0.2.3-alpha.exe` (0.2.3: the engine adopts the pair Windows makes instead of removing it). 0.2.0 made the first verified LinkLock (clone pair) the app asked for itself, 0.2.1 shipped it end to end, and 0.2.2 rebuilds the engine around it: every linked display owns a slot with a generated, saved EDID (see "Pairing memory and EDIDs" below), any number of same-size panels link independently, and Start with Windows starts the app hidden in the tray. Release notes in `CHANGELOG.md`; the sections further below that talk about 0.1.x are history.
 (sha256 `28E9B9E4EEC8FD60BEFC7E334DCC8E60299387F26B49EDBD6A3F90A3F4178CC5`, also in CHANGELOG.md).
 It carries the same driver package as 0.1.0 (`DriverVer 12/03/2026,0.1.0.1`): 0.1.1 changed the window
 and the guard, not `lkidd.dll`, and re-adding a driver package whose number HAS moved is what takes the
@@ -81,7 +81,9 @@ slot1=37123,3840,2160,60,60,34,0,13410000000|LS27D70xE
 - The engine (one thread): wanted set -> `lkctl set` only when the adapter differs -> wait for arrival
   -> `lkctl display clone` for every linked panel whose slot's display does not share its source ->
   standalone displays placed right of the panels. A slot whose mode/EDID changes is removed first and
-  made again; three refused clones take a slot out until it is turned on again. `lktray.log` says each
+  made again. If Windows pairs a panel with another linked slot (it can pair same-size panels
+  crosswise), the slots swap owners instead of being fought over (0.2.3); only a display paired with
+  nothing is taken out after three refused clones. `lktray.log` says each
   step.
 
 ## The LinkLock window (`lktray.exe`)

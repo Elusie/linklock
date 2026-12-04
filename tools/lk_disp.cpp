@@ -2289,7 +2289,7 @@ static int CmdDisplayPair(UINT32 panelTargetId, UINT32 mirrorTargetId, bool vali
 // takeover / release. A takeover parks the mirror's source rectangle on the panel's rectangle and
 // deactivates the panel's path in the same call, so the canvas does not change and no window moves -
 // and the panel's real output goes dark behind the display standing on its rectangle. That is the
-// state one of her Samsungs was left in dead-linked on 2026-12-03 13:55, and the rule for LinkLock is
+// state one of the Samsungs was left in dead-linked on 2026-12-03 13:55, and the rule for LinkLock is
 // now explicit: TAKEOVER IS A FAILURE, never a fallback. The verb refuses from 0.1.7 (see the
 // dispatch below); the code below it stays so the measured shape can be re-run deliberately in a
 // probe, and `release` stays because it undoes a takeover a 0.1.5 install left behind.

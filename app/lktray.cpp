@@ -415,7 +415,7 @@ void LoadSettings(void)
         // are missing and every default has to be inferred.
         // 0, not 1: a fresh install has to show NO LinkLock displays. An earlier build defaulted this
         // to 1, so installing over a previous install came up with a mirror per display before anyone
-        // had asked for one, and the desktop she had arranged was suddenly wider. LinkLock is turned on
+        // had asked for one, and the desktop the user had arranged was suddenly wider. LinkLock is turned on
         // per display in the window.
         WritePrivateProfileStringW(L"linklock", L"link_all_displays", L"0", g_ini);
         // `no_link` is deliberately not written: an empty value passed to WritePrivateProfileStringW
@@ -618,7 +618,7 @@ void DoSync(const wchar_t* why)
 //   (%LOCALAPPDATA%\LinkLock\edid\slotN.bin); and a slot whose display is not clone-paired with its
 //   panel gets `lkctl display clone <panel> <display>`.
 //
-// What went wrong in 0.2.1, read out of her lktray.log on 2026-12-04:
+// What went wrong in 0.2.1, read out of the user's lktray.log on 2026-12-04:
 //  - mirrors were matched to panels by SIZE (MirrorOfSize). Both Samsungs run 3840x2160, so turning
 //    LinkLock on for the second one logged "a LinkLock display of 3840x2160 is already kept for it"
 //    and returned - no display, no clone, nothing.
@@ -1123,6 +1123,64 @@ static void TendVirtual(const VirtReq* virt, int virtN)
 
 static void PostTip(void);
 
+// Windows, not the app, decides which LinkLock display it pairs with which panel when a display
+// arrives: it replays its own display database, and with two panels of the same size it can pair
+// them crosswise (0.2.2, 13:00:17 in the report: LinkLock 1 rode the right Samsung and LinkLock 2 the
+// left one). Both panels were protected, but the engine insisted on its own slot for each, called it
+// a refusal three times and removed both displays - so the cable pull a minute later found nothing to
+// hold the area. A pair Windows made is as good as one the app asked for, and fighting it only moves
+// windows: the slot follows the pair. Only the owner changes hands; the slot keeps its mode, size and
+// EDID, so nothing has to be re-created. Engine thread only.
+static int MirrorSlotOfPanel(const Panel* panels, UINT pc, const Panel& p, int prefer)
+{
+    int got = -1;
+    for (UINT k = 0; k < pc; k++)
+    {
+        if (!MirroredWith(panels[k], p)) { continue; }
+        const int ss = SlotOfRow(panels[k]);
+        if (ss < 0 || ss >= kVirtSlotBase) { continue; }
+        if (ss == prefer) { return ss; }
+        if (got < 0) { got = ss; }
+    }
+    return got;
+}
+
+static bool AdoptPairs(const Panel* panels, UINT pc, const UINT32* linked, int linkedCount)
+{
+    bool changed = false;
+    for (int i = 0; i < linkedCount; i++)
+    {
+        const UINT32 id = linked[i];
+        const Panel* p = FindPhysical(panels, pc, id);
+        if (p == nullptr || p->w == 0) { continue; }
+        const int s = MemSlotOf(id);
+        const int got = MirrorSlotOfPanel(panels, pc, *p, s);
+        if (got < 0 || got == s) { continue; }
+        SlotMem& a = gMem[got];
+        if (a.w != 0 && (a.w != p->w || a.h != p->h)) { continue; }   // a clone is one size; be sure
+        const UINT32 prev = a.panel;
+        wchar_t prevName[64];
+        StringCchCopyW(prevName, ARRAYSIZE(prevName), a.name);
+        const ULONGLONG prevUsed = a.used;
+        Log(L"engine: Windows paired %s (t=%u) with LinkLock %d instead of LinkLock %d - the slot follows "
+            L"the pair", p->name, id, got + 1, s + 1);
+        if (s >= 0)
+        {
+            // The two swap owners (or the old slot becomes free when the adopted one had nobody).
+            gMem[s].panel = prev;
+            StringCchCopyW(gMem[s].name, ARRAYSIZE(gMem[s].name), prev != 0 ? prevName : L"");
+            gMem[s].used = prev != 0 ? prevUsed : 0;
+        }
+        a.panel = id;
+        StringCchCopyW(a.name, ARRAYSIZE(a.name), p->name);
+        a.used = NowSeconds();
+        ResetTry(id);
+        if (prev != 0) { ResetTry(prev); }
+        changed = true;
+    }
+    return changed;
+}
+
 // One pass of the engine. Runs on the engine thread only.
 static void Reconcile(const wchar_t* why)
 {
@@ -1150,6 +1208,7 @@ static void Reconcile(const wchar_t* why)
             return;
         }
         if (pc == 0) { return; }        // a display query during logon can come back empty
+        if (enabled && AdoptPairs(panels, pc, linked, linkedCount)) { SaveMemory(); }
 
         // ---- 1. the wanted set
         WantEntry want[16];
@@ -1332,6 +1391,12 @@ static void Reconcile(const wchar_t* why)
                     }
                     continue;
                 }
+                if (MirrorSlotOfPanel(panels, pc, *p, s) >= 0)
+                {
+                    // Paired with another LinkLock display: the next round adopts it (AdoptPairs).
+                    again = true;
+                    continue;
+                }
                 if (GetTickCount64() < copy.next) { continue; }
 
                 wchar_t args[96];
@@ -1348,15 +1413,22 @@ static void Reconcile(const wchar_t* why)
                 const Panel* p2 = FindPhysical(check, cc, id);
                 const Panel* r2 = RowOfSlot(check, cc, s);
                 const bool paired = (p2 != nullptr && r2 != nullptr && MirroredWith(*r2, *p2));
+                // Any LinkLock pair on the panel counts: a crosswise one is adopted next round and is
+                // never a reason to take displays away.
+                const bool pairedOther = (!paired && p2 != nullptr && MirrorSlotOfPanel(check, cc, *p2, s) >= 0);
+                // Nor is a slot whose display already mirrors some other screen: removing it would
+                // drop that screen's protection.
+                bool rowBusy = false;
+                for (UINT k = 0; r2 != nullptr && k < cc && !rowBusy; k++) { rowBusy = MirroredWith(*r2, check[k]); }
                 EnterCriticalSection(&gState);
                 if (t != nullptr)
                 {
-                    if (paired) { t->fails = 0; t->next = 0; }
+                    if (paired || pairedOther) { t->fails = 0; t->next = 0; }
                     else
                     {
                         t->fails++;
                         t->next = GetTickCount64() + (5000ull << (t->fails < 4 ? t->fails : 4));
-                        if (t->fails >= 3)
+                        if (t->fails >= 3 && !rowBusy)
                         {
                             t->gaveUp = true;
                             again = true;
@@ -1364,6 +1436,7 @@ static void Reconcile(const wchar_t* why)
                     }
                 }
                 LeaveCriticalSection(&gState);
+                if (pairedOther) { again = true; }
                 if (paired) { Log(L"LinkLock %d is mirrored with %s", s + 1, p->name); }
                 else if (t != nullptr && t->gaveUp)
                 {

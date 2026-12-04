@@ -740,7 +740,7 @@ static void DrawLinkPage(HDC dc)
     int w = (gDetails.right - gDetails.left) - 2 * S(gUi, 12);
     int y = gDetails.top + S(gUi, 10);
     COLORREF ink = gPal.ink;
-    wchar_t line[220];
+    wchar_t line[512];   // 220 cut the "on" card mid-sentence ("Right now one is")
 
     if (p == nullptr)
     {
@@ -846,7 +846,7 @@ static void DrawVirtPage(HDC dc)
     int y = gTabRect[1].bottom + S(gUi, 96);      // the form and its buttons are laid out above this
     int w = (cl.right - cl.left) - 2 * pad;
     COLORREF ink = gPal.ink;
-    wchar_t line[220];
+    wchar_t line[512];   // 220 cut the "on" card mid-sentence ("Right now one is")
 
     Text(dc, x, y, w, gFontBig, ink, DT_LEFT, L"Virtual displays on the desktop");
     y += S(gUi, 28);
@@ -1589,7 +1589,10 @@ static void RunOp(HWND h, Op op)
     for (int i = 0; i < 5; i++) { EnableWindow(GetDlgItem(h, ids[i]), FALSE); }
 
     const Panel* p = Selected();
-    const wchar_t* who = (p != nullptr && p->name[0]) ? p->name : L"display";
+    // A copy, not a pointer into gPanels: Reload() below re-reads the panels, and the old pointer then
+    // named whichever display took that place in the array (0.2.2 said "LinkLock is on for Beyond TV").
+    wchar_t who[64];
+    StringCchCopyW(who, ARRAYSIZE(who), (p != nullptr && p->name[0]) ? p->name : L"display");
     UINT picked = (p != nullptr) ? p->id : 0;
     UINT pickedW = (p != nullptr) ? p->w : 0, pickedH = (p != nullptr) ? p->h : 0;
 
@@ -1667,7 +1670,7 @@ static void RunOp(HWND h, Op op)
     {
         // Read back what the desktop really did: is LinkLock asked for on this panel AND is a
         // LinkLock display riding this panel's rectangle now? "A display of that size exists
-        // somewhere" is not the promise - a parked one is the second canvas she complained about.
+        // somewhere" is not the promise - a parked one is the second canvas the user complained about.
         bool on = LinkLockRequested(picked);
         bool have = LinkLockLive(gPanels, gPanelCount, picked);
         if (on && have)
@@ -2100,7 +2103,13 @@ bool UiIsOpen(void) { return (gUi != nullptr) && IsWindowVisible(gUi); }
 void UiRefresh(void)
 {
     if (gUi == nullptr || !IsWindowVisible(gUi)) { return; }
+    // The status line reports the last click. Once the set of displays changes (a cable pulled, a
+    // LinkLock display removed) it describes a desktop that is gone, so it is cleared.
+    UINT32 before = 0, after = 0;
+    for (UINT i = 0; i < gPanelCount; i++) { before = before * 31u + gPanels[i].id; }
     Reload();
+    for (UINT i = 0; i < gPanelCount; i++) { after = after * 31u + gPanels[i].id; }
+    if (before != after) { gStatus[0] = L'\0'; }
     Layout(gUi);
     InvalidateRect(gUi, nullptr, TRUE);
 }
