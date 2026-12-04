@@ -19,8 +19,9 @@
 ---
 
 When a monitor goes to sleep, switches to another input or is turned off, Windows removes it from the
-desktop and shoves every window on it onto your other screens. When it comes back, you get to put
-everything back yourself.
+desktop and shoves every window on it onto your other screens. When it comes back, Windows tries to
+put everything back where it was - but that doesn't always work, and some applications don't take
+well to being moved and resized back and forth along the way.
 
 LinkLock fixes that. For each monitor you choose, it adds a **virtual display that mirrors it**. While
 the real monitor is there you won't notice a thing; when it drops off, the virtual display holds its
