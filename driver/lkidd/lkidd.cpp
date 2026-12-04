@@ -398,11 +398,29 @@ void SwapChainProcessor::RunCore()
     IDARG_IN_SWAPCHAINSETDEVICE SetDevice = {};
     SetDevice.pDevice = DxgiDevice.Get();
 
-    hr = IddCxSwapChainSetDevice(m_hSwapChain, &SetDevice);
-    if (FAILED(hr))
+    // DXGI_ERROR_NOT_CURRENTLY_AVAILABLE (0x887A0026) is transient: the OS hands the swap-chain
+    // over before the render adapter's side is ready (seen at every arrival on this machine, and
+    // most of all right after a clone pair forms, when the target is re-parented onto the panel's
+    // GPU). Giving up on the first answer left every LinkLock display without a drained
+    // swap-chain, so DWM stalled on it. Retry for up to ~2 s before handing the swap-chain back.
+    for (int attempt = 0; ; attempt++)
     {
-        LkLog(L"swapchain: SetDevice failed 0x%08X", (unsigned)hr);
-        return;
+        hr = IddCxSwapChainSetDevice(m_hSwapChain, &SetDevice);
+        if (SUCCEEDED(hr))
+        {
+            if (attempt > 0) { LkLog(L"swapchain: SetDevice ok after %d retries", attempt); }
+            else             { LkLog(L"swapchain: SetDevice ok"); }
+            break;
+        }
+        if (hr != DXGI_ERROR_NOT_CURRENTLY_AVAILABLE || attempt >= 40)
+        {
+            LkLog(L"swapchain: SetDevice failed 0x%08X after %d attempts", (unsigned)hr, attempt + 1);
+            return;
+        }
+        if (WaitForSingleObject(m_hTerminateEvent.Get(), 50) == WAIT_OBJECT_0)
+        {
+            return;
+        }
     }
 
     for (;;)
@@ -794,11 +812,14 @@ void IndirectMonitorContext::AssignSwapChain(IDDCX_SWAPCHAIN SwapChain, LUID Ren
 {
     m_ProcessingThread.reset();
 
+    LkLog(L"slot %u: swap-chain assigned, render adapter luid=%08X:%08X",
+          m_Desired.Slot, (unsigned)RenderAdapter.HighPart, (unsigned)RenderAdapter.LowPart);
     auto Device = make_shared<Direct3DDevice>(RenderAdapter);
-    if (FAILED(Device->Init()))
+    HRESULT initHr = Device->Init();
+    if (FAILED(initHr))
     {
         // Deleting the swap-chain tells the OS it may generate a new one later.
-        LkLog(L"slot %u: D3D init failed, dropping swap-chain", m_Desired.Slot);
+        LkLog(L"slot %u: D3D init failed 0x%08X, dropping swap-chain", m_Desired.Slot, (unsigned)initHr);
         WdfObjectDelete((WDFOBJECT)SwapChain);
     }
     else

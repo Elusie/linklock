@@ -23,3 +23,7 @@ __pycache__/
 # built packages: build\make-package.ps1 + installer\build-installer.ps1 reproduce these
 /dist/
 /build/gfx-config-dump.txt
+
+# the driver signing key: private, never published (build\make-package.ps1 creates one)
+repo-key/*.pfx
+repo-key/*.password.txt

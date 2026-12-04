@@ -1,4 +1,4 @@
-# build-probes.ps1 -- compile the small diagnostic helpers in tools\ (ini_probe, tray UI probe).
+﻿# build-probes.ps1 -- compile the small diagnostic helpers in tools\ (ini_probe, tray UI probe).
 param([string]$Root = (Split-Path -Parent $PSScriptRoot))
 $ErrorActionPreference = 'Stop'
 
@@ -13,7 +13,7 @@ if ($null -eq $cl) {
 
 Push-Location $Root
 try {
-    foreach ($probe in 'ini_probe', 'raw_paths', 'dpi_probe', 'combo_probe', 'color_probe') {
+    foreach ($probe in 'ini_probe', 'raw_paths', 'dpi_probe', 'combo_probe', 'color_probe', 'lk_pairflags', 'lk_clone') {
         & cl /nologo /W3 /EHsc /std:c++17 /utf-8 /DUNICODE /D_UNICODE /Fo'out\' "tools\$probe.cpp" /Fe"out\$probe.exe" /link /SUBSYSTEM:CONSOLE user32.lib gdi32.lib uxtheme.lib
         if ($LASTEXITCODE -ne 0) { throw "$probe compile failed" }
     }

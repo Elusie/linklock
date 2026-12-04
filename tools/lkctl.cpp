@@ -15,6 +15,8 @@
 #include <swdevice.h>
 #include <strsafe.h>
 #include <setupapi.h>
+#include <cfgmgr32.h>
+#pragma comment(lib, "cfgmgr32.lib")
 #include <initguid.h>
 #include <conio.h>
 #include <stdio.h>
@@ -208,7 +210,11 @@ static int CmdDeviceAdd(int seconds, bool persist)
     {
         wprintf(L"SwDeviceCreate failed: 0x%08lx\n", (unsigned long)hr);
         CloseHandle(notify.Event);
-        return 1;
+        // ERROR_ALREADY_EXISTS has a specific meaning here and `device ensure` needs to be able to
+        // say it: PnP still holds a node for this id (seen after a user-mode driver crash that hit
+        // the restart limit - the node is gone from pnputil and from the Enum key, but creating a new
+        // one is refused until PnP lets go, which a reboot does). It is not a broken package.
+        return (hr == HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS)) ? 5 : 1;
     }
 
     if (WaitForSingleObject(notify.Event, 20000) != WAIT_OBJECT_0)
@@ -257,6 +263,102 @@ static int CmdDeviceAdd(int seconds, bool persist)
 
     CloseHandle(notify.Event);
     return 0;
+}
+
+// `device remove` -- delete the adapter node for good (0.2.1). `device add --persist` makes the node
+// parent-present, so `pnputil /remove-device` only removes it until the next enumeration (measured
+// 2026-12-04: it came back driverless, problem 28). Re-attaching with the same id, setting the
+// lifetime back to the handle and closing the handle deletes it.
+static int CmdDeviceRemove(void)
+{
+    static const wchar_t hwids[] = L"SWD\\LKIDD\0\0";
+    static const wchar_t compat[] = L"SWD\\LKIDD\0SWD\\Generic\0\0";
+    CreateNotify notify = {};
+    notify.Event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    SW_DEVICE_CREATE_INFO info = {};
+    info.cbSize = sizeof(info);
+    info.pszzCompatibleIds = compat;
+    info.pszInstanceId = L"LKIDD";
+    info.pszzHardwareIds = hwids;
+    info.pszDeviceDescription = L"LinkLock Virtual Display Adapter";
+    info.CapabilityFlags = SWDeviceCapabilitiesRemovable;
+    HSWDEVICE device = nullptr;
+    HRESULT hr = SwDeviceCreate(L"LKIDD", L"HTREE\\ROOT\\0", &info, 0, nullptr, CreationCallback, &notify, &device);
+    if (FAILED(hr))
+    {
+        wprintf(L"SwDeviceCreate (attach) failed: 0x%08lx\n", (unsigned long)hr);
+        CloseHandle(notify.Event);
+        return 1;
+    }
+    WaitForSingleObject(notify.Event, 10000);
+    HRESULT hrLife = SwDeviceSetLifetime(device, SWDeviceLifetimeHandle);
+    SwDeviceClose(device);
+    CloseHandle(notify.Event);
+    wprintf(L"adapter node released (lifetime -> handle: 0x%08lx); it is gone once PnP lets go\n", (unsigned long)hrLife);
+    return SUCCEEDED(hrLife) ? 0 : 1;
+}
+
+// `device ensure` -- create the adapter if and only if it is not there, and never wait for input.
+//
+// This is the verb a SYSTEM scheduled task (installed by the setup wizard, every minute) runs, so the
+// driver is loaded by the MACHINE instead of by whoever happens to start the tray window. Measured on
+// 2026-12-03: a user-mode driver crash that reaches the restart limit (event 10112) leaves the node
+// unreachable, pnputil and Get-PnpDevice list nothing, and the tray's every button then does nothing
+// at all - the user is left with a program that looks broken while the only thing missing is an
+// adapter node that comes back on its own with this verb.
+//
+//   0 the adapter is there (or was just created and answers)
+//   5 PnP is still holding the old node (ERROR_ALREADY_EXISTS); the next round of the task, or a
+//     reboot, gets past it
+//   1 something else - the driver package is the thing to look at
+static int CmdDeviceEnsure(void)
+{
+    HANDLE h = OpenCtl(false);
+    if (h != INVALID_HANDLE_VALUE)
+    {
+        CloseHandle(h);
+        wprintf(L"adapter present, nothing to do\n");
+        return 0;
+    }
+    wprintf(L"no LinkLock control interface; creating the adapter node\n");
+    int rc = CmdDeviceAdd(2, true);     // 2 s of hold, then parent-present lifetime: no key press
+    if (rc == 0)
+    {
+        for (int tryNo = 0; tryNo < 10; tryNo++)
+        {
+            h = OpenCtl(false);
+            if (h != INVALID_HANDLE_VALUE)
+            {
+                CloseHandle(h);
+                wprintf(L"adapter up after %d s\n", tryNo + 1);
+                return 0;
+            }
+            Sleep(1000);
+        }
+        // 0.2.0: a node created right after the old one was removed can sit unconfigured until PnP
+        // re-enumerates (measured 2026-12-03 23:53: no 400/410 event, no setupapi section, and the
+        // adapter answered within seconds of `pnputil /scan-devices`). Do that scan here.
+        DEVINST root = 0;
+        if (CM_Locate_DevNodeW(&root, nullptr, CM_LOCATE_DEVNODE_NORMAL) == CR_SUCCESS)
+        {
+            CONFIGRET cr = CM_Reenumerate_DevNode(root, CM_REENUMERATE_SYNCHRONOUS | CM_REENUMERATE_RETRY_INSTALLATION);
+            wprintf(L"re-enumerated the device tree (cr=%lu)\n", (unsigned long)cr);
+            for (int tryNo = 0; tryNo < 10; tryNo++)
+            {
+                h = OpenCtl(false);
+                if (h != INVALID_HANDLE_VALUE)
+                {
+                    CloseHandle(h);
+                    wprintf(L"adapter up after the re-enumeration (%d s)\n", tryNo + 1);
+                    return 0;
+                }
+                Sleep(1000);
+            }
+        }
+        wprintf(L"the node was created but the driver has not answered yet\n");
+        return 4;
+    }
+    return rc;
 }
 
 // ---------------------------------------------------------------- commands
@@ -397,16 +499,18 @@ static int CmdSet(int argc, wchar_t** argv)
     }
 
     // Comma separated option values are one per entry: "edid=a.bin,b.bin".
-    static wchar_t nameStore[LK_MAX_MONITORS][64];
-    static wchar_t edidStore[LK_MAX_MONITORS][64];
-    auto SplitList = [](const wchar_t* arg, wchar_t out[LK_MAX_MONITORS][64])
+    // MAX_PATH per entry: the tray passes %LOCALAPPDATA%\LinkLock\edid\slotN.bin, which a 64-char
+    // store cut short (0.2.1 never passed an EDID, so nobody noticed).
+    static wchar_t nameStore[LK_MAX_MONITORS][MAX_PATH];
+    static wchar_t edidStore[LK_MAX_MONITORS][MAX_PATH];
+    auto SplitList = [](const wchar_t* arg, wchar_t out[LK_MAX_MONITORS][MAX_PATH])
     {
         const wchar_t* p = arg;
         for (unsigned i = 0; i < LK_MAX_MONITORS && *p != L'\0'; i++)
         {
             const wchar_t* q = wcschr(p, L',');
             size_t n = q ? (size_t)(q - p) : wcslen(p);
-            if (n > 62) { n = 62; }
+            if (n > MAX_PATH - 2) { n = MAX_PATH - 2; }
             memcpy(out[i], p, n * sizeof(wchar_t));
             out[i][n] = L'\0';
             if (q == nullptr) { break; }
@@ -691,7 +795,18 @@ int wmain(int argc, wchar_t** argv)
             }
             return CmdDeviceAdd(seconds, persist);
         }
-        wprintf(L"lkctl device add [--seconds N]\n");
+        if (argc >= 3 && wcscmp(argv[2], L"ensure") == 0)
+        {
+            return CmdDeviceEnsure();
+        }
+        if (argc >= 3 && wcscmp(argv[2], L"remove") == 0)
+        {
+            return CmdDeviceRemove();
+        }
+        wprintf(L"lkctl device add [--seconds N] [--persist]\n");
+        wprintf(L"lkctl device remove      delete the adapter node for good (elevated; uninstall)\n");
+        wprintf(L"lkctl device ensure      create the adapter only when it is missing (a SYSTEM task\n");
+        wprintf(L"                         runs this every minute; safe to run by hand any time)\n");
         return 2;
     }
     if (wcscmp(verb, L"version") == 0)

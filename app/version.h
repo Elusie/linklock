@@ -16,26 +16,33 @@
 #define LK_VERSION_H
 
 #define LK_RELEASE_MAJOR  0
-#define LK_RELEASE_MINOR  1
+#define LK_RELEASE_MINOR  2
 #define LK_RELEASE_PATCH  1
 #define LK_RELEASE_BUILD  0
 
 // Not to be confused with LK_VERSION_MAJOR/MINOR in driver\include\lk_share.h, which is the wire
 // protocol between lkctl/lktray and the driver and moves only when an IOCTL changes shape.
 //
-// "0.1.0" for the file resource and the installer; "0.1.0 alpha" wherever a human reads it.
-#define LK_VERSION_STRING      "0.1.1"
-#define LK_VERSION_LABEL_A     "0.1.1 alpha"
+// The numbers above, written out as text: for the file resource, the window title and the wizard.
+// They cannot be built from the macros (a wide string literal cannot be pasted onto a macro
+// expansion), so the check below makes forgetting one of them a compile error instead of a release
+// whose exe and wizard disagree - which is exactly how 0.1.1 shipped.
+#if (LK_RELEASE_MAJOR * 10000 + LK_RELEASE_MINOR * 100 + LK_RELEASE_PATCH) != 201
+#error "version.h: the number literals below are for 0.2.2 - move them together with the macros above"
+#endif
+#define LK_VERSION_STRING      "0.2.1"
+#define LK_VERSION_LABEL_A     "0.2.1 alpha"
 #define LK_CHANNEL_A           "alpha"
 
-#define LK_VERSION_TEXT_W      L"0.1.1"
-#define LK_VERSION_LABEL_W     L"0.1.1 alpha"
+#define LK_VERSION_TEXT_W      L"0.2.1"
+#define LK_VERSION_LABEL_W     L"0.2.1 alpha"
 
 // What DriverVer says, kept here so `lkctl version` can name the package this build expects. It is
-// deliberately NOT tied to the release number: an app-only release (0.1.1 changed lktray and lkui
-// only) ships the same lkidd.dll, and re-installing a driver package whose number has not moved is a
+// deliberately NOT tied to the release number: 0.1.6 is app + tool only and ships the 0.1.5
+// lkidd.dll unchanged (the same was true of 0.1.1, which changed lktray and lkui only).
+// Re-installing a driver package whose number has not moved is a
 // no-op - re-installing one whose number HAS moved takes the adapter down once. The fourth field is
 // the driver rebuild counter: every change to lkidd.dll bumps it, with the date in lkidd.inf.
-#define LK_DRIVER_VERSION      "0.1.0.1"
+#define LK_DRIVER_VERSION      "0.2.0.0"
 
 #endif // LK_VERSION_H

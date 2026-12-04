@@ -17,15 +17,22 @@
 ; that asks the person to read something is the license page (MIT, repo root LICENSE).
 
 #define MyAppName      "LinkLock"
-; MyAppVersion is the release number - app/version.h LK_VERSION_STRING, and it goes up with every
-; release (0.1.0, 0.1.1, ...). The driver package keeps its own number in driver\lkidd\lkidd.inf
-; (DriverVer, four parts) and only moves when lkidd.dll itself changes: replacing a driver package
-; whose number HAS moved takes the adapter down once, so an app-only release ships the driver
-; unchanged and the wizard re-adds the same package. `lkctl version` prints both numbers.
-; The release level is the channel: alpha means the install and uninstall round-trips have not been
-; run on a machine other than the one that built it.
-#define MyAppVersion   "0.1.1"
-#define MyAppChannel   "alpha"
+; MyAppVersion is the release number, taken from app/version.h (LK_VERSION_STRING) by
+; installer/build-installer.ps1 rather than kept here by hand: 0.1.1 went out with the wizard, the
+; exe and Add/Remove Programs disagreeing because a person had to change both numbers. The driver
+; package keeps its own number in driver\lkidd\lkidd.inf (DriverVer, four parts) and only moves when
+; lkidd.dll itself changes: replacing a driver package whose number HAS moved takes the adapter down
+; once, so an app-only release ships the driver unchanged and the wizard re-adds the same package.
+; `lkctl version` prints both numbers. The release level is the channel: alpha means the install and
+; uninstall round-trips have not been run on a machine other than the one that built it.
+#define MyAppVersion GetEnv('LK_VERSION_STRING')
+#define MyAppChannel GetEnv('LK_CHANNEL_A')
+#if MyAppVersion == ""
+  #error No version in the environment: compile this through installer\build-installer.ps1, which reads it from app\version.h.
+#endif
+#if MyAppChannel == ""
+  #error No release channel in the environment: compile this through installer\build-installer.ps1.
+#endif
 #define MyAppPublisher "LinkLock"
 #define MyAppURL       "https://github.com/Elusie/linklock"
 
@@ -57,7 +64,8 @@ Compression=lzma2/ultra64
 SolidCompression=yes
 WizardStyle=modern
 ; The license page: the repo root LICENSE (MIT), shown as a page of its own. A silent install skips
-; pages, so the copy installed into {app}\docs is the one that stays readable afterwards.
+; pages, so the copy installed into {app}\docs is the one that stays readable afterwards. LICENSE is
+; the only document installed: README and CHANGELOG live in the repository, not on the machine.
 LicenseFile=..\LICENSE
 ; The setup's OWN version resource: AppVersion is what lands in ProductVersion, and this ISCC
 ; (6.7.3) knows no VersionVersion/VersionDescription/VersionCompany directive, so the file
@@ -82,31 +90,39 @@ Name: "desktopicon"; Description: "Create a desktop shortcut"; \
 Source: "..\out\lktray.exe";           DestDir: "{app}"; Flags: ignoreversion
 Source: "..\out\lkctl.exe";            DestDir: "{app}"; Flags: ignoreversion
 Source: "..\out\linklock.ico";         DestDir: "{app}"; Flags: ignoreversion
-; the user's own settings: never overwrite an existing file, never remove it on uninstall
-Source: "..\out\lktray.ini";           DestDir: "{app}"; Flags: onlyifdoesntexist uninsneveruninstall
+; No lktray.ini here: an installed LinkLock keeps its settings, its pairing memory and its generated
+; EDIDs in %LOCALAPPDATA%\LinkLock, and the first start writes them (0.2.1 shipped a dev leftover).
 Source: "..\dist\driver\lkidd.dll";    DestDir: "{app}\pkg"; Flags: ignoreversion
 Source: "..\dist\driver\lkidd.inf";    DestDir: "{app}\pkg"; Flags: ignoreversion
 Source: "..\dist\driver\lkidd.cat";    DestDir: "{app}\pkg"; Flags: ignoreversion
 Source: "..\dist\driver\linklock-test.cer"; DestDir: "{app}\pkg"; Flags: ignoreversion
 Source: "linklock-setup-helpers.ps1";  DestDir: "{app}\pkg"; Flags: ignoreversion
-Source: "..\README.md";                DestDir: "{app}\docs"; Flags: ignoreversion isreadme
 Source: "..\LICENSE";                  DestDir: "{app}\docs"; Flags: ignoreversion
-Source: "..\CHANGELOG.md";             DestDir: "{app}\docs"; Flags: ignoreversion
+
+; An upgrade over an earlier 0.2.x removes the documents those versions put in {app}\docs.
+[InstallDelete]
+Type: files; Name: "{app}\docs\README.md"
+Type: files; Name: "{app}\docs\CHANGELOG.md"
+Type: files; Name: "{group}\Read me.lnk"
 
 [Icons]
-; The Start Menu folder is the shortcut set: the agent, the same window opened read only, the
-; documentation and the uninstaller. A desktop shortcut only when the task is ticked.
+; The Start Menu folder is the shortcut set: the agent, the same window opened read only and the
+; uninstaller (0.2.2: no README or CHANGELOG is installed and the wizard offers no read-me to open).
+; A desktop shortcut only when the task is ticked.
 Name: "{group}\{#MyAppName}";                     Filename: "{app}\lktray.exe"
 Name: "{group}\{#MyAppName} window (read only)";  Filename: "{app}\lktray.exe"; Parameters: "--view"
-Name: "{group}\Read me";                          Filename: "{app}\docs\README.md"
 Name: "{group}\Uninstall {#MyAppName}";           Filename: "{uninstallexe}"
 Name: "{autodesktop}\{#MyAppName}";               Filename: "{app}\lktray.exe"; Tasks: desktopicon
 
 [Registry]
-; "start with Windows" = the ordinary Run key, for every user on the machine
-Root: HKLM; Subkey: "SOFTWARE\Microsoft\Windows\CurrentVersion\Run"; \
-  ValueType: string; ValueName: "LinkLock"; ValueData: """{app}\lktray.exe"""; \
+; "Start with Windows" = the per-user Run key that the app's own checkbox reads and writes, with
+; --background so a logon start is the tray icon only. 0.2.1 wrote an all-users key without the
+; switch, which the app could neither see nor switch off. The old key is deleted on install.
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; \
+  ValueType: string; ValueName: "LinkLock"; ValueData: """{app}\lktray.exe"" --background"; \
   Tasks: autostart; Flags: uninsdeletevalue
+Root: HKLM; Subkey: "SOFTWARE\Microsoft\Windows\CurrentVersion\Run"; \
+  ValueType: none; ValueName: "LinkLock"; Flags: deletevalue
 
 [Run]
 Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; \
@@ -114,7 +130,7 @@ Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; \
   StatusMsg: "Installing the virtual display adapter..."; \
   Flags: runhidden waituntilterminated
 Filename: "{app}\lktray.exe"; Description: "Start LinkLock now"; \
-  Flags: postinstall nowait skipifsilent
+  Flags: postinstall nowait skipifsilent runasoriginaluser
 
 [UninstallRun]
 Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; \

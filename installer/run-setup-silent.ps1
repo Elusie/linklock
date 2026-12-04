@@ -1,7 +1,7 @@
 ﻿# Run the built setup silently on THIS machine, from an elevated context.
 #
-#   build\run-elevated.ps1 -File E:\Hermes Projects\linklock\installer\run-setup-silent.ps1 `
-#                          -Log  E:\Hermes Projects\linklock\build\run-setup-silent.log
+#   build\run-elevated.ps1 -File .\installer\run-setup-silent.ps1 `
+#                          -Log  .\build\run-setup-silent.log
 #   add -UninstallFirst for a clean reinstall (runs the registered uninstaller first)
 #
 # The wizard itself does the file copy and then calls {app}\pkg\linklock-setup-helpers.ps1 -Mode

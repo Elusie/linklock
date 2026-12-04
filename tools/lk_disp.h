@@ -19,7 +19,8 @@ typedef struct LK_TOPO
 } LK_TOPO;
 
 // flags: QDC_ONLY_ACTIVE_PATHS or QDC_ALL_PATHS
-bool LkQueryTopo(UINT32 flags, LK_TOPO* topo);
+// quiet = true: no message on failure, for a secondary query whose absence is cosmetic.
+bool LkQueryTopo(UINT32 flags, LK_TOPO* topo, bool quiet = false);
 void LkFreeTopo(LK_TOPO* topo);
 
 void LkPrintTopo(const LK_TOPO& topo);

@@ -105,9 +105,13 @@ class UiTool
 
         if (cmd == "windows")
         {
+            // The handle goes on the line because a modal dialog and the app window can carry the same
+            // title ("LinkLock"), and a title lookup then picks whichever UIA lists first. With the
+            // number, click/key can address the dialog itself.
             foreach (AutomationElement w in root.FindAll(TreeScope.Children, Condition.TrueCondition))
             {
-                Console.WriteLine(string.Format("'{0}' class='{1}'", w.Current.Name, w.Current.ClassName));
+                Console.WriteLine(string.Format("'{0}' class='{1}' hwnd={2}", w.Current.Name,
+                                                w.Current.ClassName, w.Current.NativeWindowHandle));
             }
             return 0;
         }
@@ -277,7 +281,7 @@ class UiTool
 
         if (cmd == "click")
         {
-            AutomationElement w = FindWindow(root, argv.Length > 1 ? argv[1] : "");
+            AutomationElement w = WindowBy(root, argv.Length > 1 ? argv[1] : "");
             if (w == null) { Console.WriteLine("no window matching '" + want + "'"); return 1; }
             IntPtr hwnd = new IntPtr(w.Current.NativeWindowHandle);
             int x = int.Parse(argv[2]), y = int.Parse(argv[3]);
@@ -294,7 +298,7 @@ class UiTool
             // messages to the control's OWN window, in its own client coordinates. (BM_CLICK is not
             // enough: it only notifies parents of buttons created with BS_NOTIFY, and these buttons
             // are plain BS_PUSHBUTTON, which is why a BM_CLICK press did nothing at all.)
-            AutomationElement w = FindWindow(root, argv.Length > 1 ? argv[1] : "");
+            AutomationElement w = WindowBy(root, argv.Length > 1 ? argv[1] : "");
             if (w == null) { Console.WriteLine("no window matching '" + want + "'"); return 1; }
             string ctl = argv.Length > 2 ? argv[2] : "";
             // A combobox takes its UIA name from the Static in front of it, so a label and its box answer
@@ -328,7 +332,7 @@ class UiTool
 
         if (cmd == "key")
         {
-            AutomationElement w = FindWindow(root, argv.Length > 1 ? argv[1] : "");
+            AutomationElement w = WindowBy(root, argv.Length > 1 ? argv[1] : "");
             if (w == null) { Console.WriteLine("no window matching '" + want + "'"); return 1; }
             IntPtr hwnd = new IntPtr(w.Current.NativeWindowHandle);
             string k = argv.Length > 2 ? argv[2].ToLower() : "";
@@ -365,7 +369,9 @@ class UiTool
         Console.WriteLine("usage: tray | invoke <name> | windows | dump <title> | close <title> | " +
                           "shot <title> <file.png> | click <title> <x> <y> | press <title> <control> | " +
                           "popups [class] | expand <title> <control> <class> [close] | " +
-                          "key <title> <key> | resize <title> <w> <h>");
+                          "key <title|hwnd=N> <key> | resize <title> <w> <h>. A window may be given by " +
+                          "title or as hwnd=N - `windows` prints the number, and a modal MessageBox " +
+                          "carries the app's own title, so a title cannot tell them apart.");
         return 1;
     }
 
@@ -377,6 +383,19 @@ class UiTool
             if ((w.Current.Name ?? "").ToLower().Contains(title.ToLower())) { return w; }
         }
         return null;
+    }
+
+    // "hwnd=<number>" addresses one window by handle; anything else is the old title lookup. A modal
+    // MessageBox carries the app's own title, so `windows` prints the handle and a test can press the
+    // dialog's OK without hoping that UIA happens to list the dialog before the app window.
+    static AutomationElement WindowBy(AutomationElement root, string spec)
+    {
+        if (spec != null && spec.StartsWith("hwnd="))
+        {
+            try { return AutomationElement.FromHandle(new IntPtr(long.Parse(spec.Substring(5)))); }
+            catch (Exception) { return null; }
+        }
+        return FindWindow(root, spec);
     }
 
     static void Walk(AutomationElement e, int depth)

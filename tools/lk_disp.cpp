@@ -8,6 +8,7 @@
 #include <conio.h>
 #include <strsafe.h>
 #include <math.h>
+#include "lk_clone_core.h"            // lkctl display clone (0.2.0)
 #include "../driver/include/lk_share.h"   // LK_EDID_BYTES, LK_NAME_CHARS: same contract as the driver
 
 // The cable, spelled out. The tray window shows this text as the answer to "how is this monitor
@@ -64,7 +65,7 @@ static bool AdvancedColor(LUID adapterId, UINT32 targetId, UINT* bits, const wch
     return true;
 }
 
-bool LkQueryTopo(UINT32 flags, LK_TOPO* topo)
+bool LkQueryTopo(UINT32 flags, LK_TOPO* topo, bool quiet)
 {
     topo->Paths = nullptr;
     topo->Modes = nullptr;
@@ -74,7 +75,7 @@ bool LkQueryTopo(UINT32 flags, LK_TOPO* topo)
     LONG rc = GetDisplayConfigBufferSizes(flags, &topo->PathCount, &topo->ModeCount);
     if (rc != ERROR_SUCCESS)
     {
-        wprintf(L"GetDisplayConfigBufferSizes: %ld\n", rc);
+        if (!quiet) { wprintf(L"GetDisplayConfigBufferSizes: %ld\n", rc); }
         return false;
     }
     if (topo->PathCount == 0)
@@ -95,7 +96,7 @@ bool LkQueryTopo(UINT32 flags, LK_TOPO* topo)
                             nullptr);
     if (rc != ERROR_SUCCESS)
     {
-        wprintf(L"QueryDisplayConfig: %ld\n", rc);
+        if (!quiet) { wprintf(L"QueryDisplayConfig: %ld\n", rc); }
         LkFreeTopo(topo);
         return false;
     }
@@ -1061,6 +1062,7 @@ static void PatchEdidIdentity(BYTE* edid, DWORD cb, unsigned product, unsigned s
         edid[slot + 5 + i] = (c >= 0x20 && c < 0x7F) ? (BYTE)c : (c == L'\0' ? 0x0A : 0x20);
     }
 
+    edid[126] = 0;      // only the base block is handed over, so it may not announce extensions
     BYTE sum = 0;
     for (DWORD i = 0; i < 127; i++) { sum = (BYTE)(sum + edid[i]); }
     edid[127] = (BYTE)(0 - sum);
@@ -1696,7 +1698,26 @@ static int CmdDisplayPanels(bool json)
     LK_TOPO topo = {};
     if (!LkQueryTopo(QDC_ONLY_ACTIVE_PATHS, &topo)) { return 1; }
 
-    if (!json) { wprintf(L"active displays (id, name, mode, desktop place, connector, who owns it):\n"); }
+    // A second, virtual-mode-aware query, used ONLY for the clone group. QDC_VIRTUAL_MODE_AWARE is what
+    // makes cloneGroupId mean anything: without it Windows puts the source MODE INDEX in those same 16
+    // bits, so every "cloneGroup" LinkLock ever printed was really an index (1,3,5,7,9 for the active
+    // paths). The flag also renumbers the mode array (15 modes instead of 10 here), which is why this
+    // verb keeps its normal query for everything else and borrows only the group number.
+    // Measured 2026-12-03 (out/lk_pairflags.exe): with the flag every real cloneGroupId on this machine
+    // reads 0xffff = DISPLAYCONFIG_PATH_CLONE_GROUP_INVALID - so a pair is NOT identified by a clone
+    // group here. It is two paths sharing ONE source at the SAME desktop rectangle, where the LinkLock
+    // target has been re-addressed as (panel adapter, tag<<24 | 0x100+slot).
+    LK_TOPO vtopo = {};
+    const bool virtualAware = LkQueryTopo(QDC_ONLY_ACTIVE_PATHS | QDC_VIRTUAL_MODE_AWARE |
+                                          QDC_VIRTUAL_REFRESH_RATE_AWARE, &vtopo, true);
+
+    if (!json) { wprintf(L"active displays (id, name, mode, desktop place, connector, who owns it, and which source drives it):\n"); }
+
+    // A clone pair is two paths that share ONE source. Anything that has to know whether a LinkLock
+    // display really mirrors a panel - the tray, chiefly - reads exactly this: same source id on the
+    // same adapter means one desktop surface feeding both. Measured 2026-12-03: a merged pair shows
+    // two paths with source id 0 (cloneGroup 1) for the left Samsung and source id 1 (cloneGroup 4)
+    // for the right one, and the LinkLock path then reports the PANEL's adapter, not ours.
     for (UINT32 i = 0; i < topo.PathCount; i++)
     {
         const DISPLAYCONFIG_PATH_INFO& p = topo.Paths[i];
@@ -1710,6 +1731,56 @@ static int CmdDisplayPanels(bool json)
         if (p.targetInfo.modeInfoIdx < topo.ModeCount)
         {
             DescribeMode(topo.Modes[p.targetInfo.modeInfoIdx], mode, ARRAYSIZE(mode));
+        }
+
+        // Who else is fed by this path's source?
+        wchar_t shared[96] = L"";
+        for (UINT32 j = 0; j < topo.PathCount; j++)
+        {
+            const DISPLAYCONFIG_PATH_INFO& q = topo.Paths[j];
+            if (j == i) { continue; }
+            if (q.sourceInfo.id == p.sourceInfo.id &&
+                q.sourceInfo.adapterId.LowPart == p.sourceInfo.adapterId.LowPart &&
+                q.sourceInfo.adapterId.HighPart == p.sourceInfo.adapterId.HighPart &&
+                p.sourceInfo.id != 0xFFFFFFFF)
+            {
+                size_t used = wcslen(shared);
+                if (used && used < ARRAYSIZE(shared) - 2) { shared[used++] = L'+'; shared[used] = 0; }
+                StringCchPrintfW(shared + used, ARRAYSIZE(shared) - used, L"%u", q.targetInfo.id);
+            }
+        }
+
+        // Clone group: only meaningful for a virtual-mode-aware query. 0xffff = "no clone group"
+        // (DISPLAYCONFIG_PATH_CLONE_GROUP_INVALID), which is what every path on this machine reads.
+        wchar_t clone[24] = L"n/a";
+        if (virtualAware)
+        {
+            // Same target, read from the virtual-mode-aware query: 0xffff = "no clone group"
+            // (DISPLAYCONFIG_PATH_CLONE_GROUP_INVALID), which is what every path here reads today.
+            UINT32 cg = 0xFFFF;
+            for (UINT32 k = 0; k < vtopo.PathCount; k++)
+            {
+                const DISPLAYCONFIG_PATH_INFO& v = vtopo.Paths[k];
+                if (v.targetInfo.id == p.targetInfo.id &&
+                    v.targetInfo.adapterId.LowPart == p.targetInfo.adapterId.LowPart &&
+                    v.targetInfo.adapterId.HighPart == p.targetInfo.adapterId.HighPart)
+                { cg = v.sourceInfo.cloneGroupId; break; }
+            }
+            if (cg == 0xFFFF) { StringCchCopyW(clone, ARRAYSIZE(clone), L"-"); }
+            else { StringCchPrintfW(clone, ARRAYSIZE(clone), L"%u", cg); }
+        }
+        // Windows re-addresses a LinkLock slot it has merged into a panel as
+        // (panel adapter, tag<<24 | 0x100+slot); the tag is per arrival and the slot's own id is gone.
+        // Show both halves so a pair is visible in this line instead of being mistaken for a panel.
+        wchar_t tagged[32] = L"-";
+        if ((p.targetInfo.id >> 24) != 0)
+        {
+            // An UNPAIRED LinkLock slot answers as 0x100+slot on our own adapter (measured:
+            // t=258 and t=259 for slots 2 and 3). A PAIRED one is re-addressed by Windows onto the
+            // panel adapter with a tag in the top byte - 0x64000100 and 0x66000201 at 12:50 - so the low
+            // 24 bits are Windows' own number, not our slot: print it as `low=`, never claim a slot.
+            StringCchPrintfW(tagged, ARRAYSIZE(tagged), L"tag=%02x low=%03x",
+                             p.targetInfo.id >> 24, p.targetInfo.id & 0x00FFFFFFu);
         }
 
         LONG x = 0, y = 0, w = 0, h = 0;
@@ -1740,10 +1811,11 @@ static int CmdDisplayPanels(bool json)
             const wchar_t* enc = L"";
             const bool colour = AdvancedColor(p.targetInfo.adapterId, p.targetInfo.id, &bits, &enc);
             wprintf(L"t=%u|name=%s|mode=%s|x=%ld|y=%ld|w=%lu|h=%lu|conn=%s|owner=%s"
-                    L"|bits=%u|enc=%s\n",
+                    L"|bits=%u|enc=%s|src=%u|srcad=%08x|with=%s|clone=%s|tagged=%s\n",
                     p.targetInfo.id, name, mode, x, y, w, h,
                     TechName(p.targetInfo.outputTechnology), owner,
-                    colour ? bits : 0, colour ? enc : L"");
+                    colour ? bits : 0, colour ? enc : L"",
+                    p.sourceInfo.id, p.sourceInfo.adapterId.LowPart, shared, clone, tagged);
             continue;
         }
 
@@ -1753,11 +1825,14 @@ static int CmdDisplayPanels(bool json)
         wchar_t colourText[48] = L"unknown";
         if (colour) { StringCchPrintfW(colourText, ARRAYSIZE(colourText), L"%u-bit %s", bits, enc); }
         wprintf(L"  t=%-4u %-24ls %-16ls at (%5ld,%5ld) %5lux%-5lu conn=%-24ls owner=%-9ls"
-                L" colour=%s\n",
+                L" colour=%-13s source=%08x:%u shared_with=%s clone=%s tagged=%s\n",
                 p.targetInfo.id, name, mode, x, y, w, h,
-                TechName(p.targetInfo.outputTechnology), owner, colourText);
+                TechName(p.targetInfo.outputTechnology), owner, colourText,
+                p.sourceInfo.adapterId.LowPart, p.sourceInfo.id,
+                shared[0] ? shared : L"(alone)", clone, tagged);
     }
     LkFreeTopo(&topo);
+    if (virtualAware) { LkFreeTopo(&vtopo); }
     return 0;
 }
 
@@ -1881,19 +1956,140 @@ static int CmdDisplayOff(UINT32 targetId)
 // pair: give a panel a LinkLock display by clone-attach, not by moving rectangles
 //
 // A clone pair is ONE source reached by TWO paths. So the pairing does not need a stored desktop
-// position written anywhere (which is what the 2026-12-02 pass thought it would need): the LinkLock
-// path is pointed at the source the panel is already driven from. No source rectangle is read and
-// none is moved, which is exactly what `display place` does wrong - place swaps two rectangles, and
-// because a mirror and a panel report the same target mode the OS moves the PHYSICAL panel.
+// position written anywhere: the LinkLock path is pointed at the source the panel is already
+// driven from. No source rectangle is read and none is moved, which is what `display place` does
+// wrong - place swaps two rectangles, and because a mirror and a panel report the same target
+// mode the OS moves the PHYSICAL panel.
 //
-// The panel's path goes first in the array. Windows gives the first path of a source the priority,
-// and the panel has to keep it: the whole point is that the panel keeps showing its own picture.
-// The mirror keeps its own target identity and its own target mode, so it stays recognisable as a
-// LinkLock monitor with its own scale bucket.
+// What the OS accepts is narrower than "point the mirror path at the panel's source id", and the
+// 2026-12-03 11:20 measurement on this desktop says so exactly: a PVM-sized mirror (t=256) fully
+// attached at (7680,0) beside the PVM (t=37121) at (7680,1080), pair validate ran eight times
+// 1.5 s apart after polling the display set - every one returned 87 ERROR_INVALID_PARAMETER. The
+// display WAS attached; the refused thing is the shape. A path's source must live on the adapter
+// that owns the path's TARGET: the mirror target sits on LinkLock's adapter (536b002a) and the
+// panel source on the GPU's (00015ffe), so naming that cross-adapter pair cannot validate. When
+// Windows clone-attaches an indirect display itself, the mirror path then reports the PANEL's
+// adapter (raw_paths, 2026-12-02), so the shapes below also re-attribute the mirror path's target
+// adapter - and its target-mode entry's adapter - to the panel's, which is the only
+// representation in which the pair lives inside one adapter's path list.
 //
-// Validate always runs first and changes nothing, so the OS's answer can be measured on a working
-// desktop without disturbing anybody.
+// Every shape is validated first and validation changes nothing, so the OS's answer can be
+// measured on a working desktop without disturbing anybody. The first shape that validates is
+// the one applied, and the output names it; if all fail, the caller (lktray) logs the codes.
 // ---------------------------------------------------------------------------
+
+// The desktop rectangle a path's source surface occupies, found by target id.
+static bool SrcRectOf(const LK_TOPO& t, UINT32 targetId, LONG* x, LONG* y, LONG* w, LONG* h)
+{
+    for (UINT32 i = 0; i < t.PathCount; i++)
+    {
+        const DISPLAYCONFIG_PATH_INFO& p = t.Paths[i];
+        if (p.targetInfo.id != targetId) { continue; }
+        if (p.sourceInfo.modeInfoIdx >= t.ModeCount ||
+            t.Modes[p.sourceInfo.modeInfoIdx].infoType != DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE)
+        {
+            return false;
+        }
+        const DISPLAYCONFIG_SOURCE_MODE& s = t.Modes[p.sourceInfo.modeInfoIdx].sourceMode;
+        *x = (LONG)s.position.x; *y = (LONG)s.position.y;
+        *w = (LONG)s.width; *h = (LONG)s.height;
+        return true;
+    }
+    return false;
+}
+
+// One candidate description of the clone pair: which extra re-attribution to apply to the
+// mirror path, and whether the two paired paths go to the front of the array (panel first, so
+// Windows gives the source's priority to the panel and keeps it showing its own picture).
+struct PairShape {
+    const wchar_t* name;
+    bool reattributeTarget;   // mirror path's targetInfo.adapterId := panel's
+    bool reattributeMode;     // mirror's target-mode entry id.adapterId := panel's
+    bool panelFirst;          // reorder: panel path then mirror path
+    bool reverse;             // the other direction: the PANEL path rides the mirror's surface,
+                              // so the LinkLock display drives both targets (a true clone the
+                              // other way round, measured orientation 2026-12-03)
+    bool reattributePanel;    // with reverse: the panel's target/mode entries follow the source
+                              // onto the LinkLock adapter
+};
+
+// Build the candidate's path and mode arrays; returns the index the mirror path ended up at.
+static UINT32 BuildPairPaths(const LK_TOPO& topo, int panelIdx, int mirrorIdx, const PairShape& sh,
+                             DISPLAYCONFIG_PATH_INFO* paths, DISPLAYCONFIG_MODE_INFO* modes)
+{
+    for (UINT32 i = 0; i < topo.ModeCount; i++) { modes[i] = topo.Modes[i]; }
+    UINT32 np = 0, mirrorSlot = 0;
+    if (sh.panelFirst)
+    {
+        paths[np++] = topo.Paths[panelIdx];           // first of the source: keeps priority
+        mirrorSlot = np;
+        paths[np++] = topo.Paths[mirrorIdx];
+        for (UINT32 i = 0; i < topo.PathCount; i++)
+        {
+            if ((int)i == panelIdx || (int)i == mirrorIdx) { continue; }
+            paths[np++] = topo.Paths[i];
+        }
+    }
+    else
+    {
+        for (UINT32 i = 0; i < topo.PathCount; i++) { paths[i] = topo.Paths[i]; }
+        mirrorSlot = (UINT32)mirrorIdx;
+    }
+    if (sh.reverse)
+    {
+        UINT32 panelSlot = sh.panelFirst ? 0 : (UINT32)panelIdx;
+        // Keep the mirror path exactly as queried (it already rides its own surface) and move the
+        // PANEL path onto that surface. The panel's old source entry is retyped to NONE, because a
+        // SOURCE entry no path references is what the validator keeps refusing.
+        paths[panelSlot].sourceInfo = topo.Paths[mirrorIdx].sourceInfo;
+        UINT32 orphan = topo.Paths[panelIdx].sourceInfo.modeInfoIdx;
+        if (orphan < topo.ModeCount &&
+            modes[orphan].infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE)
+        {
+            modes[orphan].infoType = (DISPLAYCONFIG_MODE_INFO_TYPE)0;
+        }
+        if (sh.reattributePanel)
+        {
+            paths[panelSlot].targetInfo.adapterId = topo.Paths[mirrorIdx].targetInfo.adapterId;
+            if (topo.Paths[panelIdx].targetInfo.modeInfoIdx < topo.ModeCount)
+            {
+                modes[topo.Paths[panelIdx].targetInfo.modeInfoIdx].adapterId =
+                    topo.Paths[mirrorIdx].targetInfo.adapterId;
+            }
+        }
+        if (sh.reattributeTarget)
+        {
+            paths[mirrorSlot].targetInfo.adapterId = topo.Paths[panelIdx].targetInfo.adapterId;
+        }
+        if (sh.reattributeMode &&
+            topo.Paths[mirrorIdx].targetInfo.modeInfoIdx < topo.ModeCount)
+        {
+            modes[topo.Paths[mirrorIdx].targetInfo.modeInfoIdx].adapterId =
+                topo.Paths[panelIdx].targetInfo.adapterId;
+        }
+        return mirrorSlot;
+    }
+    paths[mirrorSlot].sourceInfo = topo.Paths[panelIdx].sourceInfo;   // one surface, two paths
+    if (sh.reattributeTarget)
+    {
+        paths[mirrorSlot].targetInfo.adapterId = topo.Paths[panelIdx].targetInfo.adapterId;
+    }
+    if (sh.reattributeMode &&
+        topo.Paths[mirrorIdx].targetInfo.modeInfoIdx < topo.ModeCount)
+    {
+        modes[topo.Paths[mirrorIdx].targetInfo.modeInfoIdx].adapterId =
+            topo.Paths[panelIdx].targetInfo.adapterId;
+    }
+    return mirrorSlot;
+}
+
+static UINT32 PairShapeFlags(const PairShape& sh, UINT32 base)
+{
+    UINT32 flags = base | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES;
+    if (sh.panelFirst) { flags |= SDC_ALLOW_PATH_ORDER_CHANGES; }
+    return flags;
+}
+
 static int CmdDisplayPair(UINT32 panelTargetId, UINT32 mirrorTargetId, bool validateOnly)
 {
     LK_TOPO topo = {};
@@ -1944,6 +2140,9 @@ static int CmdDisplayPair(UINT32 panelTargetId, UINT32 mirrorTargetId, bool vali
             mirrorTargetId, mirrorName, panelTargetId, panelName, pp.sourceInfo.id,
             (LONG)surf.position.x, (LONG)surf.position.y,
             (ULONG)surf.width, (ULONG)surf.height);
+    wprintf(L"mirror target adapter %08x%08x, panel target adapter %08x%08x\n",
+            mp.targetInfo.adapterId.HighPart, mp.targetInfo.adapterId.LowPart,
+            pp.targetInfo.adapterId.HighPart, pp.targetInfo.adapterId.LowPart);
 
     // Snapshot every other path's rectangle so the read-back can prove that the apply moved
     // nothing but the pair. A clone set pins its rectangle, so anything else shifting is a bug.
@@ -1962,49 +2161,62 @@ static int CmdDisplayPair(UINT32 panelTargetId, UINT32 mirrorTargetId, bool vali
         before[beforeCount++] = { p.targetInfo.id, (LONG)s.position.x, (LONG)s.position.y };
     }
 
-    DISPLAYCONFIG_PATH_INFO* paths = new DISPLAYCONFIG_PATH_INFO[topo.PathCount];
-    DISPLAYCONFIG_MODE_INFO* modes = new DISPLAYCONFIG_MODE_INFO[topo.ModeCount];
+    // One adapter per path is the rule the 87s keep proving, so the re-attributed shapes go
+    // first; the plain source rename (0.1.0..0.1.4) is tried last and still kept, because a
+    // future pair inside one adapter would not need the re-attribution at all.
+    const PairShape shapes[] = {
+        { L"panel rides the mirror surface (reverse)",               false, false, true,  true,  false },
+        { L"reverse + panel target on the LinkLock adapter",         false, false, true,  true,  true  },
+        { L"reverse, kept order",                                    false, false, false, true,  false },
+        { L"source rename + target on the panel's adapter",          true,  false, true,  false, false },
+        { L"source rename + target and mode entry, panel first",     true,  true,  true,  false, false },
+        { L"source rename + target on the panel's adapter, kept order",     true,  false, false, false, false },
+        { L"source rename + target and mode entry, kept order",      true,  true,  false, false, false },
+        { L"source rename only (0.1.4 shape)",                       false, false, true,  false, false },
+    };
 
-    UINT np = 0;
-    paths[np++] = topo.Paths[panelIdx];                  // first of the source: keeps priority
-    DISPLAYCONFIG_PATH_INFO clone = topo.Paths[mirrorIdx];
-    clone.sourceInfo = topo.Paths[panelIdx].sourceInfo;  // one surface, two paths
-    paths[np++] = clone;
-    for (UINT32 i = 0; i < topo.PathCount; i++)
+    int okShape = -1;
+    for (UINT si = 0; si < ARRAYSIZE(shapes) && okShape < 0; si++)
     {
-        if ((int)i == panelIdx || (int)i == mirrorIdx) { continue; }
-        paths[np++] = topo.Paths[i];
+        DISPLAYCONFIG_PATH_INFO* paths = new DISPLAYCONFIG_PATH_INFO[topo.PathCount];
+        DISPLAYCONFIG_MODE_INFO* modes = new DISPLAYCONFIG_MODE_INFO[topo.ModeCount];
+        BuildPairPaths(topo, panelIdx, mirrorIdx, shapes[si], paths, modes);
+        LONG rc = Apply(topo.PathCount, paths, topo.ModeCount, modes,
+                        PairShapeFlags(shapes[si], SDC_VALIDATE), shapes[si].name);
+        if (rc == ERROR_SUCCESS) { okShape = (int)si; }
+        delete[] paths;
+        delete[] modes;
     }
-    // The mode array is replayed verbatim. Re-packing it renumbers the indices under the remaining
-    // paths and that reads as a bad parameter; an entry nothing points at is allowed.
-    for (UINT32 i = 0; i < topo.ModeCount; i++) { modes[i] = topo.Modes[i]; }
 
-    LONG rc = Apply(topo.PathCount, paths, topo.ModeCount, modes,
-                    SDC_VALIDATE | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES,
-                    L"pair validate");
-    if (rc != ERROR_SUCCESS)
+    if (okShape < 0)
     {
-        wprintf(L"the OS refuses this pairing (%ld). Nothing was changed: validate is free.\n", rc);
+        wprintf(L"the OS refuses this pairing; every shape above answered with the code printed "
+                L"beside it. Nothing was changed: validate is free.\n");
         wprintf(L"t=%u keeps its own surface and t=%u keeps showing its own picture.\n",
                 mirrorTargetId, panelTargetId);
-        delete[] paths; delete[] modes; delete[] before;
+        delete[] before;
         LkFreeTopo(&topo);
         return 1;
     }
+    const PairShape& sh = shapes[okShape];
+    wprintf(L"the OS ACCEPTS this pairing (shape: %s)\n", sh.name);
     if (validateOnly)
     {
-        wprintf(L"the OS ACCEPTS this pairing. --validate asked for the answer only, so nothing "
-                L"was applied.\n");
-        delete[] paths; delete[] modes; delete[] before;
+        wprintf(L"--validate asked for the answer only, so nothing was applied.\n");
+        delete[] before;
         LkFreeTopo(&topo);
         return 0;
     }
 
+    // Rebuild the winning candidate exactly as validated.
+    DISPLAYCONFIG_PATH_INFO* paths = new DISPLAYCONFIG_PATH_INFO[topo.PathCount];
+    DISPLAYCONFIG_MODE_INFO* modes = new DISPLAYCONFIG_MODE_INFO[topo.ModeCount];
+    BuildPairPaths(topo, panelIdx, mirrorIdx, sh, paths, modes);
+
     // No save yet: a pair that turns out wrong must not be written into the driver-store database,
     // so persistence is a second call after the live pair has been read back.
-    rc = Apply(topo.PathCount, paths, topo.ModeCount, modes,
-               SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES,
-               L"pair apply");
+    LONG rc = Apply(topo.PathCount, paths, topo.ModeCount, modes,
+                    PairShapeFlags(sh, SDC_APPLY), L"pair apply");
     if (rc != ERROR_SUCCESS)
     {
         wprintf(L"applying the pair failed: %ld\n", rc);
@@ -2024,10 +2236,14 @@ static int CmdDisplayPair(UINT32 panelTargetId, UINT32 mirrorTargetId, bool vali
             if (p.targetInfo.id == panelTargetId)  { srcPanel  = p.sourceInfo.id; }
             if (p.targetInfo.id == mirrorTargetId) { srcMirror = p.sourceInfo.id; }
         }
-        paired = (srcPanel != 0 && srcPanel == srcMirror);
-        wprintf(L"after: t=%u source=%u, t=%u source=%u -> %s\n",
-                panelTargetId, srcPanel, mirrorTargetId, srcMirror,
-                paired ? L"ONE surface, the pair is live" : L"still two surfaces");
+        LONG px = 0, py = 0, pw = 0, ph = 0, mx = 0, my = 0, mw = 0, mh = 0;
+        bool haveP = SrcRectOf(after, panelTargetId, &px, &py, &pw, &ph);
+        bool haveM = SrcRectOf(after, mirrorTargetId, &mx, &my, &mw, &mh);
+        paired = (srcPanel != 0 && srcPanel == srcMirror) ||
+                 (haveP && haveM && px == mx && py == my && pw == mw && ph == mh && pw > 0);
+        wprintf(L"after: t=%u source=%u at (%ld,%ld), t=%u source=%u at (%ld,%ld) -> %s\n",
+                panelTargetId, srcPanel, px, py, mirrorTargetId, srcMirror, mx, my,
+                paired ? L"ONE rectangle, the pair is live" : L"still two surfaces");
 
         for (UINT32 b = 0; b < beforeCount; b++)
         {
@@ -2048,7 +2264,7 @@ static int CmdDisplayPair(UINT32 panelTargetId, UINT32 mirrorTargetId, bool vali
                 if ((LONG)s.position.x != before[b].x || (LONG)s.position.y != before[b].y)
                 {
                     wprintf(L"  WARNING: display %u moved from (%ld,%ld) to (%ld,%ld)\n",
-                            p.targetInfo.id, before[b].x, before[b].y,
+                            before[b].id, before[b].x, before[b].y,
                             (LONG)s.position.x, (LONG)s.position.y);
                 }
                 break;
@@ -2062,13 +2278,523 @@ static int CmdDisplayPair(UINT32 panelTargetId, UINT32 mirrorTargetId, bool vali
         // Only persist a pair the OS confirmed, and say it when the save is refused: the pair is
         // live either way, it just is not remembered for the next boot.
         Apply(topo.PathCount, paths, topo.ModeCount, modes,
-              SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES |
-              SDC_SAVE_TO_DATABASE, L"pair save");
+              PairShapeFlags(sh, SDC_APPLY) | SDC_SAVE_TO_DATABASE, L"pair save");
     }
 
     delete[] paths; delete[] modes; delete[] before;
     LkFreeTopo(&topo);
     return paired ? 0 : 1;
+}
+
+// takeover / release. A takeover parks the mirror's source rectangle on the panel's rectangle and
+// deactivates the panel's path in the same call, so the canvas does not change and no window moves -
+// and the panel's real output goes dark behind the display standing on its rectangle. That is the
+// state one of her Samsungs was left in dead-linked on 2026-12-03 13:55, and the rule for LinkLock is
+// now explicit: TAKEOVER IS A FAILURE, never a fallback. The verb refuses from 0.1.7 (see the
+// dispatch below); the code below it stays so the measured shape can be re-run deliberately in a
+// probe, and `release` stays because it undoes a takeover a 0.1.5 install left behind.
+//
+// What LinkLock asks for instead is Windows' own clone pair: one surface, two paths, both displays
+// live. `display pair`/`collide` measure the limits of the userspace call (87 for a cross-adapter
+// source rename, and a collide that resolves by displacing the display instead of merging it), so the
+// pair has to come from the OS in its arrival path - see MirroredWith() in app/lktray.cpp.
+//
+// The panel path is deactivated by clearing PATH_ACTIVE. Two shapes are tried, and validation is
+// free, so the OS picks: (0) the panel keeps its source record and surface entry in the supplied
+// array - only the PATH_ACTIVE bit changes - which leaves `release` everything it needs from the
+// queried topology; (1) the source record is zeroed and its SOURCE entry retyped to NULL, in
+// case the validator refuses two same-rectangle SOURCE entries while one path is inactive.
+// ---------------------------------------------------------------------------
+
+// Put one path's source surface on the desktop rectangle (x,y,w,h). Only allowed when the path's
+// source surface already is w x h - resizing a surface is the mode's business, not the caller's.
+static bool PutSource(DISPLAYCONFIG_PATH_INFO* paths, DISPLAYCONFIG_MODE_INFO* modes, int idx,
+                      LONG x, LONG y, LONG w, LONG h)
+{
+    UINT32 m = paths[idx].sourceInfo.modeInfoIdx;
+    if (m == DISPLAYCONFIG_PATH_MODE_IDX_INVALID ||
+        modes[m].infoType != DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE)
+    {
+        return false;
+    }
+    if ((LONG)modes[m].sourceMode.width != w || (LONG)modes[m].sourceMode.height != h)
+    {
+        return false;
+    }
+    modes[m].sourceMode.position.x = x;
+    modes[m].sourceMode.position.y = y;
+    return true;
+}
+
+// Deactivate one path: PATH_ACTIVE cleared. With scrub, the source record is also zeroed and its
+// SOURCE entry retyped to NULL, so no two entries claim one source id at one rectangle.
+static void DropPath(DISPLAYCONFIG_PATH_INFO* paths, DISPLAYCONFIG_MODE_INFO* modes, int idx,
+                     bool scrub)
+{
+    paths[idx].flags &= ~DISPLAYCONFIG_PATH_ACTIVE;
+    if (!scrub) { return; }
+    memset(&paths[idx].sourceInfo, 0, sizeof(paths[idx].sourceInfo));
+    paths[idx].sourceInfo.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+}
+
+// collide: park one display's desktop rectangle exactly on top of another LIVE display's rectangle
+// and move NOTHING else. Two active paths that want one rectangle is the state Windows resolves into
+// a clone pair: measured 2026-12-02, it answers with two paths on one source id and the mirror path
+// then reports the panel's adapter. The two verbs that exist cannot produce this state. `place`
+// swaps the other path out to the mirror's old rectangle, which drags a physical panel - and the
+// windows on it - across the desktop. `takeover` deactivates the panel's path in the same call, so
+// the panel goes dark: a hand-over, not a mirror. The difference is exactly one step: the panel's
+// path stays ACTIVE here.
+//
+// One field changes: the mirror path's source position. The sizes must be equal, because a source
+// rectangle that disagrees with its target mode makes EVERY supplied apply return 87 for the whole
+// topology, not just this call. The apply saves to the database, which is where Windows keeps a pair
+// for the next arrival.
+// One collide attempt: copy the live topology, move the mirror's surface onto the panel's rectangle
+// and - for shape B - empty the mirror's source record so the OS has to fill it in. validateOnly
+// means the call carries SDC_VALIDATE and the desktop is not touched.
+//
+// 0.1.7: this used to be inline in a loop that stopped at the first shape answering 0. Shape A
+// always answers 0, so shape B - the only collide request that does NOT name a source, and the one
+// left untested by every pair experiment ever run - had never been asked. Each shape now gets its
+// own validated answer before anything applies.
+static LONG CollideApply(const LK_TOPO& topo, int panelIdx, int mirrorIdx,
+                         LONG px, LONG py, LONG pw, LONG ph, int shape, bool validateOnly)
+{
+    DISPLAYCONFIG_PATH_INFO* paths = new DISPLAYCONFIG_PATH_INFO[topo.PathCount];
+    DISPLAYCONFIG_MODE_INFO* modes = new DISPLAYCONFIG_MODE_INFO[topo.ModeCount];
+    for (UINT32 i = 0; i < topo.PathCount; i++) { paths[i] = topo.Paths[i]; }
+    for (UINT32 i = 0; i < topo.ModeCount; i++) { modes[i] = topo.Modes[i]; }
+
+    LONG rc = (LONG)ERROR_INVALID_PARAMETER;
+    if (!PutSource(paths, modes, mirrorIdx, px, py, pw, ph))
+    {
+        wprintf(L"  the mirror's surface cannot move onto the panel rectangle\n");
+    }
+    else
+    {
+        wchar_t label[64];
+        if (shape == 1)
+        {
+            paths[mirrorIdx].sourceInfo.id          = 0;
+            paths[mirrorIdx].sourceInfo.adapterId   = topo.Paths[panelIdx].sourceInfo.adapterId;
+            paths[mirrorIdx].sourceInfo.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+            paths[mirrorIdx].sourceInfo.statusFlags = 0;
+            swprintf(label, 64, L"collide B, surface left to the OS");
+        }
+        else
+        {
+            swprintf(label, 64, L"collide A, display's own surface");
+        }
+        rc = Apply(topo.PathCount, paths, topo.ModeCount, modes,
+                   SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES |
+                   (validateOnly ? SDC_VALIDATE : (SDC_APPLY | SDC_SAVE_TO_DATABASE)),
+                   label);
+    }
+    delete[] paths; delete[] modes;
+    return rc;
+}
+
+static int CmdDisplayCollide(UINT32 panelTargetId, UINT32 mirrorTargetId, bool validateOnly)
+{
+    LK_TOPO topo = {};
+    if (!LkQueryTopo(QDC_ONLY_ACTIVE_PATHS, &topo)) { return 1; }
+
+    int panelIdx = -1, mirrorIdx = -1;
+    for (UINT32 i = 0; i < topo.PathCount; i++)
+    {
+        if (topo.Paths[i].targetInfo.id == panelTargetId)  { panelIdx  = (int)i; }
+        if (topo.Paths[i].targetInfo.id == mirrorTargetId) { mirrorIdx = (int)i; }
+    }
+    if (panelIdx < 0 || mirrorIdx < 0 || panelIdx == mirrorIdx)
+    {
+        wprintf(L"collide needs both displays ACTIVE on the desktop: t=%u is %s, t=%u is %s\n",
+                panelTargetId,  panelIdx  < 0 ? L"not in the active set" : L"in the active set",
+                mirrorTargetId, mirrorIdx < 0 ? L"not in the active set" : L"in the active set");
+        LkFreeTopo(&topo);
+        return 1;
+    }
+
+    wchar_t panelName[128] = L"?", mirrorName[128] = L"?";
+    LkTargetName(topo.Paths[panelIdx], panelName, ARRAYSIZE(panelName));
+    LkTargetName(topo.Paths[mirrorIdx], mirrorName, ARRAYSIZE(mirrorName));
+
+    LONG px = 0, py = 0, pw = 0, ph = 0, mx = 0, my = 0, mw = 0, mh = 0;
+    if (!SrcRectOf(topo, panelTargetId, &px, &py, &pw, &ph) ||
+        !SrcRectOf(topo, mirrorTargetId, &mx, &my, &mw, &mh))
+    {
+        wprintf(L"both displays need a source surface on the desktop for this\n");
+        LkFreeTopo(&topo);
+        return 1;
+    }
+
+    wprintf(L"collide: t=%u (%s) surface %lux%lu at (%ld,%ld) moves onto the rectangle of "
+            L"t=%u (%s) at (%ld,%ld) %lux%lu - the panel is not moved anywhere\n",
+            mirrorTargetId, mirrorName, mw, mh, mx, my,
+            panelTargetId, panelName, px, py, pw, ph);
+
+    if (pw != mw || ph != mh)
+    {
+        wprintf(L"the two surfaces are %lux%lu and %lux%lu: one rectangle cannot hold two sizes, "
+                L"and a rectangle that disagrees with a mode breaks every later apply. Make the "
+                L"LinkLock display the panel's size first (lkctl set).\n",
+                (unsigned long)mw, (unsigned long)mh, (unsigned long)pw, (unsigned long)ph);
+        LkFreeTopo(&topo);
+        return 1;
+    }
+
+    // Two shapes:
+    //   (A) the mirror keeps its own surface and only its desktop rectangle moves onto the panel's.
+    //       Measured 2026-12-03 16:11: Windows accepts the call (-> 0) and de-conflicts by putting
+    //       the display next to the panel at (-1992,-2160) instead of merging the two surfaces.
+    //   (B) the mirror's source record is emptied (source id 0, no mode entry, status cleared) with
+    //       the path left ACTIVE: the target then asks the OS for a surface, and the only surface at
+    //       that rectangle is the panel's. Every `pair` shape named a source explicitly and measured
+    //       87 across adapters; shape B is the request with no source named at all.
+    const wchar_t* shapeName[2] = { L"A (own surface)", L"B (surface left to the OS)" };
+    LONG rcValid[2] = { (LONG)ERROR_INVALID_PARAMETER, (LONG)ERROR_INVALID_PARAMETER };
+    int okShape = -1;
+    for (int shape = 0; shape < 2; shape++)
+    {
+        rcValid[shape] = CollideApply(topo, panelIdx, mirrorIdx, px, py, pw, ph, shape, true);
+        wprintf(L"  collide shape %s validates -> %ld\n", shapeName[shape], (long)rcValid[shape]);
+        if (rcValid[shape] == ERROR_SUCCESS && okShape < 0) { okShape = shape; }
+    }
+
+    if (validateOnly)
+    {
+        wprintf(L"--validate asked for the answer only, so nothing was applied.\n");
+        LkFreeTopo(&topo);
+        return okShape < 0 ? 1 : 0;
+    }
+
+    if (okShape < 0)
+    {
+        wprintf(L"the OS refuses this collision; the codes are printed above. Nothing was changed.\n");
+        LkFreeTopo(&topo);
+        return 1;
+    }
+
+    wprintf(L"applying collide shape %s\n", shapeName[okShape]);
+    LONG rc = CollideApply(topo, panelIdx, mirrorIdx, px, py, pw, ph, okShape, false);
+    if (rc != ERROR_SUCCESS)
+    {
+        wprintf(L"the apply of shape %c failed -> %ld\n", okShape ? L'B' : L'A', (long)rc);
+        LkFreeTopo(&topo);
+        return 1;
+    }
+
+    // Believe the readback, not the return code: what matters is whether Windows turned the two
+    // surfaces into one. Equal source ids means one surface feeding both displays = a mirror.
+    LK_TOPO after = {};
+    if (!LkQueryTopo(QDC_ONLY_ACTIVE_PATHS, &after))
+    {
+        wprintf(L"the topology cannot be read back after the collide\n");
+        LkFreeTopo(&topo);
+        return 1;
+    }
+    bool paired = false;
+    for (UINT32 i = 0; i < after.PathCount; i++)
+    {
+        for (UINT32 j = i + 1; j < after.PathCount; j++)
+        {
+            const DISPLAYCONFIG_PATH_INFO& a = after.Paths[i];
+            const DISPLAYCONFIG_PATH_INFO& b = after.Paths[j];
+            bool setAB = (a.targetInfo.id == panelTargetId && b.targetInfo.id == mirrorTargetId);
+            bool setBA = (b.targetInfo.id == panelTargetId && a.targetInfo.id == mirrorTargetId);
+            if (!setAB && !setBA) { continue; }
+            bool sameSrc = (a.sourceInfo.id == b.sourceInfo.id &&
+                            a.sourceInfo.adapterId.HighPart == b.sourceInfo.adapterId.HighPart &&
+                            a.sourceInfo.adapterId.LowPart  == b.sourceInfo.adapterId.LowPart);
+            paired = sameSrc;
+            wprintf(L"  readback: t=%u source %08x%08x:%u, t=%u source %08x%08x:%u -> %s\n",
+                    a.targetInfo.id, a.sourceInfo.adapterId.HighPart, a.sourceInfo.adapterId.LowPart,
+                    a.sourceInfo.id,
+                    b.targetInfo.id, b.sourceInfo.adapterId.HighPart, b.sourceInfo.adapterId.LowPart,
+                    b.sourceInfo.id,
+                    sameSrc ? L"ONE surface feeding both = MIRROR"
+                            : L"two separate surfaces = no mirror");
+        }
+    }
+    for (UINT32 i = 0; i < topo.PathCount; i++)
+    {
+        UINT32 id = topo.Paths[i].targetInfo.id;
+        if (id == panelTargetId || id == mirrorTargetId) { continue; }
+        LONG ox, oy, ow, oh, nx, ny, nw, nh;
+        if (!SrcRectOf(topo, id, &ox, &oy, &ow, &oh)) { continue; }
+        if (!SrcRectOf(after, id, &nx, &ny, &nw, &nh))
+        {
+            wprintf(L"  WARNING: t=%u left the desktop during the collide\n", id);
+            continue;
+        }
+        if (nx != ox || ny != oy)
+        {
+            wprintf(L"  WARNING: t=%u moved from (%ld,%ld) to (%ld,%ld)\n", id, ox, oy, nx, ny);
+        }
+    }
+    bool panelLive = false, mirrorLive = false;
+    for (UINT32 i = 0; i < after.PathCount; i++)
+    {
+        if (after.Paths[i].targetInfo.id == panelTargetId)  { panelLive  = true; }
+        if (after.Paths[i].targetInfo.id == mirrorTargetId) { mirrorLive = true; }
+    }
+    if (!panelLive)  { wprintf(L"  WARNING: the panel's path is no longer active\n"); }
+    if (!mirrorLive) { wprintf(L"  WARNING: the mirror's path is no longer active\n"); }
+    LkFreeTopo(&after);
+    LkFreeTopo(&topo);
+    return paired ? 0 : 2;
+}
+
+static int CmdDisplayTakeover(UINT32 panelTargetId, UINT32 mirrorTargetId, bool validateOnly)
+{
+    LK_TOPO topo = {};
+    if (!LkQueryTopo(QDC_ONLY_ACTIVE_PATHS, &topo)) { return 1; }
+
+    int panelIdx = -1, mirrorIdx = -1;
+    for (UINT32 i = 0; i < topo.PathCount; i++)
+    {
+        if (topo.Paths[i].targetInfo.id == panelTargetId)  { panelIdx  = (int)i; }
+        if (topo.Paths[i].targetInfo.id == mirrorTargetId) { mirrorIdx = (int)i; }
+    }
+    if (panelIdx < 0 || mirrorIdx < 0 || panelIdx == mirrorIdx)
+    {
+        wprintf(L"takeover needs both displays ACTIVE on the desktop: t=%u is %s, t=%u is %s\n",
+                panelTargetId, panelIdx  < 0 ? L"not in the active set" : L"in the active set",
+                mirrorTargetId, mirrorIdx < 0 ? L"not in the active set" : L"in the active set");
+        LkFreeTopo(&topo);
+        return 1;
+    }
+
+    wchar_t panelName[128] = L"?", mirrorName[128] = L"?";
+    LkTargetName(topo.Paths[panelIdx], panelName, ARRAYSIZE(panelName));
+    LkTargetName(topo.Paths[mirrorIdx], mirrorName, ARRAYSIZE(mirrorName));
+
+    LONG px = 0, py = 0, pw = 0, ph = 0, mx = 0, my = 0, mw = 0, mh = 0;
+    bool haveP = SrcRectOf(topo, panelTargetId, &px, &py, &pw, &ph);
+    bool haveM = SrcRectOf(topo, mirrorTargetId, &mx, &my, &mw, &mh);
+    if (!haveP || !haveM)
+    {
+        wprintf(L"both displays need a source surface on the desktop for this\n");
+        LkFreeTopo(&topo);
+        return 1;
+    }
+
+    wprintf(L"takeover: t=%u (%s) surface at (%ld,%ld) %lux%lu takes the rectangle of "
+            L"t=%u (%s) at (%ld,%ld) %lux%lu\n",
+            mirrorTargetId, mirrorName, mx, my, mw, mh,
+            panelTargetId, panelName, px, py, pw, ph);
+
+    if (pw != mw || ph != mh)
+    {
+        wprintf(L"the two surfaces are %lux%lu and %lux%lu: the sizes must match so the canvas "
+                L"cannot change. Create the mirror at the panel's mode first.\n",
+                (unsigned long)mw, (unsigned long)mh, (unsigned long)pw, (unsigned long)ph);
+        LkFreeTopo(&topo);
+        return 1;
+    }
+
+    int okShape = -1;
+    for (int scrub = 0; scrub < 2 && okShape < 0; scrub++)
+    {
+        DISPLAYCONFIG_PATH_INFO* paths = new DISPLAYCONFIG_PATH_INFO[topo.PathCount];
+        DISPLAYCONFIG_MODE_INFO* modes = new DISPLAYCONFIG_MODE_INFO[topo.ModeCount];
+        for (UINT32 i = 0; i < topo.PathCount; i++) { paths[i] = topo.Paths[i]; }
+        for (UINT32 i = 0; i < topo.ModeCount; i++) { modes[i] = topo.Modes[i]; }
+
+        LONG rc = ERROR_INVALID_PARAMETER;
+        wchar_t shape[64];
+        swprintf(shape, 64, L"takeover %s", scrub ? L"with source scrubbed" : L"keeping the source record");
+        if (PutSource(paths, modes, mirrorIdx, px, py, pw, ph))
+        {
+            DropPath(paths, modes, panelIdx, scrub != 0);
+            rc = Apply(topo.PathCount, paths, topo.ModeCount, modes,
+                       SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES |
+                       (validateOnly ? SDC_VALIDATE : SDC_APPLY), shape);
+        }
+        else
+        {
+            wprintf(L"the mirror's surface cannot move onto the panel rectangle\n");
+        }
+        delete[] paths; delete[] modes;
+        if (rc == ERROR_SUCCESS) { okShape = scrub; }
+    }
+    if (okShape < 0)
+    {
+        wprintf(L"the OS refuses this takeover; the codes are printed above. Nothing was changed.\n");
+        LkFreeTopo(&topo);
+        return 1;
+    }
+    if (validateOnly)
+    {
+        wprintf(L"--validate asked for the answer only, so nothing was applied.\n");
+        LkFreeTopo(&topo);
+        return 0;
+    }
+
+    LK_TOPO after = {};
+    if (LkQueryTopo(QDC_ONLY_ACTIVE_PATHS, &after))
+    {
+        for (UINT32 i = 0; i < topo.PathCount; i++)
+        {
+            UINT32 id = topo.Paths[i].targetInfo.id;
+            if (id == panelTargetId || id == mirrorTargetId) { continue; }
+            LONG ox, oy, ow, oh;
+            if (!SrcRectOf(topo, id, &ox, &oy, &ow, &oh)) { continue; }
+            LONG nx, ny, nw, nh;
+            if (!SrcRectOf(after, id, &nx, &ny, &nw, &nh))
+            {
+                wprintf(L"  WARNING: t=%u left the desktop during the takeover\n", id);
+                continue;
+            }
+            if (nx != ox || ny != oy)
+            {
+                wprintf(L"  WARNING: t=%u moved from (%ld,%ld) to (%ld,%ld)\n", id, ox, oy, nx, ny);
+            }
+        }
+        bool panelLive = false, mirrorLive = false;
+        LONG nx, ny, nw, nh;
+        SrcRectOf(after, mirrorTargetId, &nx, &ny, &nw, &nh);
+        for (UINT32 i = 0; i < after.PathCount; i++)
+        {
+            if (after.Paths[i].targetInfo.id == panelTargetId)  { panelLive  = true; }
+            if (after.Paths[i].targetInfo.id == mirrorTargetId) { mirrorLive = true; }
+        }
+        wprintf(L"after: t=%u %s, t=%u %s at (%ld,%ld) -> %s\n",
+                panelTargetId, panelLive ? L"live" : L"off (its output sleeps)",
+                mirrorTargetId, mirrorLive ? L"live" : L"off", nx, ny,
+                (!panelLive && mirrorLive) ? L"the handoff is clean" : L"UNEXPECTED live set");
+        LkFreeTopo(&after);
+    }
+    LkFreeTopo(&topo);
+    return 0;
+}
+
+static void LkReleaseReport(UINT32 panelTargetId, UINT32 mirrorTargetId)
+{
+    LK_TOPO after = {};
+    if (!LkQueryTopo(QDC_ONLY_ACTIVE_PATHS, &after)) { return; }
+    bool pLive = false, mLive = false;
+    for (UINT32 i = 0; i < after.PathCount; i++)
+    {
+        if (after.Paths[i].targetInfo.id == panelTargetId)  { pLive = true; }
+        if (after.Paths[i].targetInfo.id == mirrorTargetId) { mLive = true; }
+    }
+    LONG nx = 0, ny = 0, nw = 0, nh = 0;
+    SrcRectOf(after, panelTargetId, &nx, &ny, &nw, &nh);
+    wprintf(L"after: t=%u %s at (%ld,%ld), t=%u %s -> %s\n",
+            panelTargetId, pLive ? L"live" : L"OFF", nx, ny,
+            mirrorTargetId, mLive ? L"still live" : L"path dropped from the desktop (the monitor "
+                                   L"stays on the adapter until the wanted set drops it)",
+            pLive ? L"the panel is back on its own output"
+                  : L"the panel did not wake - it is unavailable (cable out or power off)");
+    LkFreeTopo(&after);
+}
+
+static int CmdDisplayRelease(UINT32 panelTargetId, UINT32 mirrorTargetId, bool validateOnly)
+{
+    // "Give the panel's space back" is not a question of reviving the panel's old path: measured
+    // 2026-12-03 12:42 (`display paths <panel>` after a takeover), the all-paths table keeps only
+    // combination rows for that target - no target-mode entry anywhere and the panel's own source
+    // binding gone - so there is nothing true left to describe in a supplied array. What the OS does
+    // honor, measured 12:44, is its own database: `apply database current` (the fix mechanism, -> 0)
+    // switched the pair by itself - the available physical target woke at its remembered rectangle
+    // with the desktop position and scale Windows stored for it, and the LinkLock path stepped off
+    // the desktop while the monitor stayed on the adapter. One call, no canvas change.
+    LK_TOPO active = {};
+    if (!LkQueryTopo(QDC_ONLY_ACTIVE_PATHS, &active)) { return 1; }
+    bool panelLive = false;
+    int mirrorIdx = -1;
+    for (UINT32 i = 0; i < active.PathCount; i++)
+    {
+        if (active.Paths[i].targetInfo.id == panelTargetId)  { panelLive = true; }
+        if (active.Paths[i].targetInfo.id == mirrorTargetId) { mirrorIdx = (int)i; }
+    }
+    if (panelLive)
+    {
+        wprintf(L"t=%u is already live on the desktop - nothing is taken over here\n", panelTargetId);
+        LkFreeTopo(&active);
+        return 0;
+    }
+    if (mirrorIdx < 0)
+    {
+        wprintf(L"t=%u is not ACTIVE on the desktop, and t=%u is dark: nothing to hand back except "
+                L"the re-detect below\n", mirrorTargetId, panelTargetId);
+    }
+    if (validateOnly)
+    {
+        wprintf(L"--validate: the release is the OS re-detect (apply database current), which has "
+                L"no separate validation; it was measured to -> 0 and to wake t=%u at its stored "
+                L"rectangle.\n", panelTargetId);
+        LkFreeTopo(&active);
+        return 0;
+    }
+
+    wprintf(L"release: re-detect from the OS database so t=%u wakes on its own output while t=%u "
+            L"steps down\n", panelTargetId, mirrorTargetId);
+    LONG rc = Apply(0, nullptr, 0, nullptr, SDC_APPLY | SDC_USE_DATABASE_CURRENT,
+                    L"release re-detect");
+    if (rc != ERROR_SUCCESS)
+    {
+        rc = Apply(0, nullptr, 0, nullptr, SDC_APPLY | SDC_USE_DATABASE_CURRENT | SDC_ALLOW_CHANGES,
+                   L"release re-detect, allow changes");
+    }
+    LkFreeTopo(&active);
+    LkReleaseReport(panelTargetId, mirrorTargetId);
+
+    // Fallback for the case the database could not resolve by itself: the mirror's surface still
+    // physically standing where the panel wants to wake. Park the surface clear of the whole desktop
+    // (the canvas grows only while parked - nothing moves, because only empty space was added),
+    // re-detect, and report again.
+    {
+        LK_TOPO now = {};
+        if (!LkQueryTopo(QDC_ONLY_ACTIVE_PATHS, &now)) { return 0; }
+        bool pLive = false;
+        for (UINT32 i = 0; i < now.PathCount; i++)
+        {
+            if (now.Paths[i].targetInfo.id == panelTargetId) { pLive = true; }
+        }
+        if (pLive) { LkFreeTopo(&now); return 0; }
+
+        int mIdx = -1;
+        for (UINT32 i = 0; i < now.PathCount; i++)
+        {
+            if (now.Paths[i].targetInfo.id == mirrorTargetId) { mIdx = (int)i; }
+        }
+        if (mIdx >= 0)
+        {
+            LONG mx = 0, my = 0, mw = 0, mh = 0;
+            if (SrcRectOf(now, mirrorTargetId, &mx, &my, &mw, &mh))
+            {
+                LONG right = 0;
+                for (UINT32 i = 0; i < now.PathCount; i++)
+                {
+                    LONG px = 0, py = 0, pw = 0, ph = 0;
+                    if (!SrcRectOf(now, now.Paths[i].targetInfo.id, &px, &py, &pw, &ph)) { continue; }
+                    if (px + pw > right) { right = px + pw; }
+                }
+                DISPLAYCONFIG_PATH_INFO* paths = new DISPLAYCONFIG_PATH_INFO[now.PathCount];
+                DISPLAYCONFIG_MODE_INFO* modes = new DISPLAYCONFIG_MODE_INFO[now.ModeCount];
+                for (UINT32 i = 0; i < now.PathCount; i++) { paths[i] = now.Paths[i]; }
+                for (UINT32 i = 0; i < now.ModeCount; i++) { modes[i] = now.Modes[i]; }
+                UINT32 sm = paths[mIdx].sourceInfo.modeInfoIdx;
+                if (sm < now.ModeCount && modes[sm].infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE)
+                {
+                    modes[sm].sourceMode.position.x = right + 64;
+                    wprintf(L"fallback: parking t=%u at (%ld,%ld) and re-detecting once more\n",
+                            mirrorTargetId, right + 64, my);
+                    Apply(now.PathCount, paths, now.ModeCount, modes,
+                          SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES | SDC_APPLY,
+                          L"release park");
+                    Apply(0, nullptr, 0, nullptr, SDC_APPLY | SDC_USE_DATABASE_CURRENT,
+                          L"release re-detect after park");
+                }
+                delete[] paths; delete[] modes;
+            }
+        }
+        LkFreeTopo(&now);
+    }
+    LkReleaseReport(panelTargetId, mirrorTargetId);
+    return 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -2105,7 +2831,8 @@ static bool LkPreferredTargetMode(LUID adapter, UINT32 targetId, DISPLAYCONFIG_T
     return true;
 }
 
-static int CmdDisplayOn(UINT32 targetId, bool validateOnly, bool allowForeign)
+static int CmdDisplayOn(UINT32 targetId, bool validateOnly, bool allowForeign,
+                        bool haveAt, LONG atX, LONG atY)
 {
     LK_TOPO active = {};
     if (!LkQueryTopo(QDC_ONLY_ACTIVE_PATHS, &active)) { return 1; }
@@ -2183,7 +2910,10 @@ static int CmdDisplayOn(UINT32 targetId, bool validateOnly, bool allowForeign)
     // A place of its own, to the right of everything that is on the desktop today. Placing it on
     // top of a live display would start a rectangle argument with the OS, and the point of this
     // verb is to add a display, not to rearrange the ones that work.
-    LONG right = 0;
+    // `--at x,y` overrides that: the guard re-arms a display whose panel dropped a second later,
+    // and the one rectangle that matters then is the rectangle the panel remembered - nothing else
+    // on the desktop is live there, so there is no argument to start.
+    LONG right = 0, top = 0;
     for (UINT32 i = 0; i < active.PathCount; i++)
     {
         const DISPLAYCONFIG_PATH_INFO& p = active.Paths[i];
@@ -2197,8 +2927,10 @@ static int CmdDisplayOn(UINT32 targetId, bool validateOnly, bool allowForeign)
         if (edge > right) { right = edge; }
     }
 
-    wprintf(L"turning display %u (%s) on at %ux%u, placed at (%ld,0), adapter '%s'\n",
-            targetId, name, mw, mh, right, adapter);
+    if (haveAt) { right = atX; top = atY; }
+
+    wprintf(L"turning display %u (%s) on at %ux%u, placed at (%ld,%ld), adapter '%s'\n",
+            targetId, name, mw, mh, right, top, adapter);
 
     // active paths verbatim, then the revived one with two new mode entries appended.
     UINT32 pc = active.PathCount + 1;
@@ -2221,7 +2953,7 @@ static int CmdDisplayOn(UINT32 targetId, bool validateOnly, bool allowForeign)
     modes[srcIdx].adapterId = want.sourceInfo.adapterId;
     modes[srcIdx].id        = want.sourceInfo.id;    // and the source id for a source entry
     modes[srcIdx].sourceMode.position.x = right;
-    modes[srcIdx].sourceMode.position.y = 0;
+    modes[srcIdx].sourceMode.position.y = top;
     // The rectangle is exactly the mode: disagreeing sizes are the 87 that poisons an apply.
     modes[srcIdx].sourceMode.width  = (UINT16)mw;
     modes[srcIdx].sourceMode.height = (UINT16)mh;
@@ -2359,6 +3091,18 @@ static int CmdDisplaySync(void)
             continue;
         }
 
+        // Only our own displays. A physical panel whose desktop rectangle disagrees with its mode is
+        // Windows' business, and resizing that rectangle moves the user's windows: `display sync`
+        // used to follow the mode everywhere, which is one way an agent-driven repair ended up
+        // re-stacking a working desktop. LinkLock monitors are recognised by their device path (the
+        // vendor id our INF writes, or the stand-in name Windows gives a monitor with no EDID).
+        wchar_t dev[512] = L"";
+        LkTargetDevicePath(p, dev, ARRAYSIZE(dev));
+        if (wcsstr(dev, L"LLK") == nullptr && wcsstr(dev, L"Default_Monitor") == nullptr)
+        {
+            continue;
+        }
+
         DISPLAYCONFIG_SOURCE_MODE& src = topo.Modes[p.sourceInfo.modeInfoIdx].sourceMode;
         const DISPLAYCONFIG_TARGET_MODE& tgt = topo.Modes[p.targetInfo.modeInfoIdx].targetMode;
         UINT32 tw = tgt.targetVideoSignalInfo.activeSize.cx;
@@ -2395,6 +3139,372 @@ static int CmdDisplaySync(void)
     return rc == ERROR_SUCCESS ? 0 : 1;
 }
 
+// ---------------------------------------------------------------- the place a display arrives
+//
+// Neither the driver nor this tool decides WHERE a new display lands on the desktop. At arrival
+// Windows restores each monitor's saved desktop place from
+//   HKLM\SYSTEM\CurrentControlSet\Control\GraphicsDrivers\Configuration\<monitor names joined with '+'>
+// whose children 00,01,... are the SOURCES - a clone pair is one source, so a PAIRED LinkLock monitor
+// has no child of its own, it is folded into the panel's - and every child carries the values
+// 'Position.cx'/'Position.cy'. The child at index i belongs to the i-th name in the key's own name.
+//
+// That store is the whole difference between the one pairing this machine has ever shown and every
+// failure since: in the four-slot batch (build\logs\mech-015r.log) the arriving slots' saved places
+// were ALREADY the panels' rectangles, so Windows clone-attached them with no pair call at all; a
+// single slot asked for by a window click arrives at the place some parked display had last time -
+// measured at 19:36:20, the layout key written by that very click holds its LinkLock child at
+// (9600,0) - and a display that arrives where no live panel sits can never pair.
+//
+// `display seed <panel target id> <slot>` writes the clicked panel's rectangle into that slot's saved
+// place, in every stored layout whose OTHER children already match the live panel set, and records the
+// values it replaced in %LOCALAPPDATA%\LinkLock\placement-restore.txt for `--restore`. Write access to
+// that key comes from the setup wizard's 'display placement store' step; without it the call fails
+// with 5 and says so instead of pretending it seeded anything.
+static const wchar_t* kCfgKeyPath =
+    L"SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers\\Configuration";
+
+static bool SeedGetDword(HKEY parent, const wchar_t* subKey, const wchar_t* value, DWORD* out)
+{
+    HKEY h = nullptr;
+    if (RegOpenKeyExW(parent, subKey, 0, KEY_READ | KEY_WOW64_64KEY, &h) != ERROR_SUCCESS)
+        return false;
+    DWORD cb = sizeof(DWORD), type = 0;
+    LSTATUS s = RegQueryValueExW(h, value, nullptr, &type, (BYTE*)out, &cb);
+    RegCloseKey(h);
+    return s == ERROR_SUCCESS && type == REG_DWORD && cb == sizeof(DWORD);
+}
+
+static bool SeedSetDword(HKEY parent, const wchar_t* subKey, const wchar_t* value, DWORD v,
+                         LSTATUS* status)
+{
+    HKEY h = nullptr;
+    LSTATUS s = RegOpenKeyExW(parent, subKey, 0, KEY_SET_VALUE | KEY_WOW64_64KEY, &h);
+    if (s != ERROR_SUCCESS) { if (status) *status = s; return false; }
+    s = RegSetValueExW(h, value, 0, REG_DWORD, (const BYTE*)&v, sizeof(v));
+    RegCloseKey(h);
+    if (status) *status = s;
+    return s == ERROR_SUCCESS;
+}
+
+// 'NOEDID_1414_008B' is the prefix of every LinkLock monitor's stored name (no EDID yet: the vendor
+// is 0x1414 = the driver's, product 0x008B); the tail is the slot's persistent OS id, 0x100+slot.
+// A long joined key name gets abbreviated by Windows to '<head>^<MD5>', which loses the tail, so a
+// key with several LinkLock children and only abbreviated names cannot be attributed to one slot and
+// is skipped out loud rather than guessed at.
+static bool NameIsLinkLock(const wchar_t* name)
+{
+    // The head only: a joined layout name longer than the registry's 255-character key-name limit is
+    // abbreviated by Windows to '<head>^<MD5>', and the head can stop IN THE MIDDLE of a monitor name -
+    // measured 2026-12-03, where the layout written at 20:42:49 names its LinkLock monitor
+    // 'NOEDID_1414_00^<MD5>'. Asking for the full 'NOEDID_1414_008B' matched nothing at all, which is
+    // why `seed` reported 0 layouts while slot-key-times listed thirty.
+    return wcsstr(name, L"NOEDID_1414_0") != nullptr;
+}
+
+static int CmdDisplaySeed(int argc, wchar_t** argv)
+{
+    // lkctl display seed <panelTargetId> <slot> [--dry] [--restore]
+    // --restore takes the values back from placement-restore.txt (last write wins per entry).
+    if (argc < 5)
+    {
+        wprintf(L"lkctl display seed <panelTargetId> <slot> [--dry] [--restore]\n");
+        return 1;
+    }
+    bool dry = false, undo = false;
+    for (int i = 5; i < argc; i++)
+    {
+        if (wcscmp(argv[i], L"--dry") == 0)      { dry = true; }
+        else if (wcscmp(argv[i], L"--restore") == 0) { undo = true; }
+    }
+    UINT32 panelT = (UINT32)_wtoi(argv[3]);
+    int slot = _wtoi(argv[4]);
+
+    wchar_t restorePath[1024];
+    {
+        wchar_t base[MAX_PATH];
+        if (FAILED(SHGetFolderPathW(nullptr, CSIDL_LOCAL_APPDATA, nullptr, 0, base)))
+            StringCchCopyW(base, ARRAYSIZE(base), L".");
+        wchar_t dir[MAX_PATH + 32];
+        StringCchPrintfW(dir, ARRAYSIZE(dir), L"%s\\LinkLock", base);
+        CreateDirectoryW(dir, nullptr);
+        StringCchPrintfW(restorePath, ARRAYSIZE(restorePath), L"%s\\placement-restore.txt", dir);
+    }
+
+    HKEY cfg = nullptr;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, kCfgKeyPath, 0,
+                      KEY_READ | KEY_ENUMERATE_SUB_KEYS | KEY_WOW64_64KEY, &cfg) != ERROR_SUCCESS)
+    {
+        wprintf(L"cannot open HKLM\\%s\n", kCfgKeyPath);
+        return 1;
+    }
+
+    if (undo)
+    {
+        // One entry per line: <key name>|<child index>|<old x>|<old y>. Applying them in file order
+        // puts the last-seen value of each entry back, which is what a second seed left standing.
+        FILE* f = _wfopen(restorePath, L"r");
+        if (f == nullptr)
+        {
+            wprintf(L"no restore file at %s - nothing to undo\n", restorePath);
+            RegCloseKey(cfg);
+            return 1;
+        }
+        wchar_t line[17000];
+        int back = 0, failed = 0;
+        while (fgetws(line, (int)ARRAYSIZE(line), f) != nullptr)
+        {
+            wchar_t* save = nullptr;
+            wchar_t* pKey = wcstok_s(line, L"|", &save);
+            wchar_t* pIdx = pKey ? wcstok_s(nullptr, L"|", &save) : nullptr;
+            wchar_t* pX   = pIdx ? wcstok_s(nullptr, L"|", &save) : nullptr;
+            wchar_t* pY   = pX   ? wcstok_s(nullptr, L"|", &save) : nullptr;
+            if (pKey == nullptr || pIdx == nullptr || pX == nullptr || pY == nullptr) { continue; }
+            wchar_t sub[17000];
+            StringCchPrintfW(sub, ARRAYSIZE(sub), L"%s\\%02X", pKey, (unsigned)_wtoi(pIdx));
+            LSTATUS s1 = 0, s2 = 0;
+            if (SeedSetDword(cfg, sub, L"Position.cx", (DWORD)(LONG)_wtol(pX), &s1) &&
+                SeedSetDword(cfg, sub, L"Position.cy", (DWORD)(LONG)_wtol(pY), &s2)) { back++; }
+            else { failed++; wprintf(L"  could not put %s back: %lu\n", sub, (unsigned long)s1); }
+        }
+        fclose(f);
+        RegCloseKey(cfg);
+        wprintf(L"restored %d saved place(s), %d failed\n", back, failed);
+        return failed ? 1 : 0;
+    }
+
+    // The rectangle we want the slot to arrive on, and the live panel set the stored layout has to
+    // match before it is the one Windows will restore.
+    LK_TOPO topo = {};
+    if (!LkQueryTopo(QDC_ONLY_ACTIVE_PATHS, &topo)) { RegCloseKey(cfg); return 1; }
+    struct Rect { LONG x, y; };
+    Rect live[16];
+    int liveCount = 0, panelIdx = -1;
+    LONG px = 0, py = 0; ULONG pw = 0, ph = 0;
+    for (UINT32 i = 0; i < topo.PathCount; i++)
+    {
+        const DISPLAYCONFIG_PATH_INFO& path = topo.Paths[i];
+        if (path.sourceInfo.modeInfoIdx >= topo.ModeCount ||
+            topo.Modes[path.sourceInfo.modeInfoIdx].infoType != DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE)
+        {
+            continue;
+        }
+        const DISPLAYCONFIG_SOURCE_MODE& m = topo.Modes[path.sourceInfo.modeInfoIdx].sourceMode;
+        if (liveCount < (int)ARRAYSIZE(live)) { live[liveCount].x = m.position.x; live[liveCount].y = m.position.y; liveCount++; }
+        if (path.targetInfo.id == panelT)
+        {
+            panelIdx = (int)i; px = m.position.x; py = m.position.y; pw = m.width; ph = m.height;
+        }
+    }
+    LkFreeTopo(&topo);
+    if (panelIdx < 0)
+    {
+        wprintf(L"display %u is not an active path; nothing to seed\n", panelT);
+        RegCloseKey(cfg);
+        return 1;
+    }
+    wprintf(L"slot %d should arrive at (%ld,%ld), the rectangle display %u runs (%lux%lu)\n",
+            slot, px, py, panelT, pw, ph);
+
+    wchar_t slotTail[64];
+    StringCchPrintfW(slotTail, ARRAYSIZE(slotTail), L"NOEDID_1414_008B_00000000_FFFFFFFF_%X",
+                     0x100 + slot);
+
+    FILE* rf = nullptr;
+    int keysMatched = 0, seeded = 0, accessDenied = 0;
+    wchar_t keyName[16384];
+    // Second-choice layouts: named for the slot, but describing a different panel arrangement.
+    static wchar_t pendingKey[4][16384];
+    int pendingChild[4] = { -1, -1, -1, -1 }, pendingCount = 0;
+    LONG pendingOldX[4] = { 0, 0, 0, 0 }, pendingOldY[4] = { 0, 0, 0, 0 };
+    for (DWORD ki = 0; ; ki++)
+    {
+        DWORD cch = ARRAYSIZE(keyName);
+        LSTATUS e = RegEnumKeyExW(cfg, ki, keyName, &cch, nullptr, nullptr, nullptr, nullptr);
+        if (e == ERROR_NO_MORE_ITEMS || e != ERROR_SUCCESS) { break; }
+
+        // The key's own name is the ordered, '+'-joined list of the monitors this layout holds.
+        wchar_t* names[24];
+        int nameCount = 0;
+        {
+            // Tokenise a COPY: wcstok_s writes NULs into the string it splits, and `keyName` is still
+            // needed whole afterwards as the path to open (HKLM\...\Configuration\<keyName>\<child>).
+            static wchar_t nameCopy[16384];
+            StringCchCopyW(nameCopy, ARRAYSIZE(nameCopy), keyName);
+            wchar_t* save = nullptr;
+            for (wchar_t* t = wcstok_s(nameCopy, L"+", &save);
+                 t != nullptr && nameCount < (int)ARRAYSIZE(names);
+                 t = wcstok_s(nullptr, L"+", &save))
+            {
+                names[nameCount++] = t;
+            }
+        }
+        bool hasLinkLock = false;
+        for (int i = 0; i < nameCount; i++) { if (NameIsLinkLock(names[i])) { hasLinkLock = true; break; } }
+        if (!hasLinkLock) { continue; }     // nothing of ours is stored in this layout
+
+        HKEY hk = nullptr;
+        if (RegOpenKeyExW(cfg, keyName, 0, KEY_READ | KEY_ENUMERATE_SUB_KEYS | KEY_WOW64_64KEY,
+                          &hk) != ERROR_SUCCESS) { continue; }
+
+        struct Child { int index; LONG x, y; bool ours; bool linklock; };
+        Child kids[24];
+        int kidCount = 0, llCount = 0, oursCount = 0;
+        bool covered[16] = { false };
+        for (DWORD ci = 0; ci < 24; ci++)
+        {
+            wchar_t childName[64];
+            DWORD ccch = ARRAYSIZE(childName);
+            if (RegEnumKeyExW(hk, ci, childName, &ccch, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS)
+            {
+                break;
+            }
+            int idx = (int)wcstol(childName, nullptr, 16);
+            DWORD cx = 0, cy = 0;
+            if (!SeedGetDword(hk, childName, L"Position.cx", &cx) ||
+                !SeedGetDword(hk, childName, L"Position.cy", &cy))
+            {
+                continue;
+            }
+            const wchar_t* mname = (idx >= 0 && idx < nameCount) ? names[idx] : L"";
+            bool isLL = NameIsLinkLock(mname);
+            bool isOurs = isLL && wcsstr(mname, slotTail) != nullptr;
+            if (isLL) { llCount++; }
+            if (isOurs) { oursCount++; }
+            if (!isLL)
+            {
+                for (int li = 0; li < liveCount; li++)
+                {
+                    if (live[li].x == (LONG)cx && live[li].y == (LONG)cy) { covered[li] = true; }
+                }
+            }
+            if (kidCount < (int)ARRAYSIZE(kids))
+            {
+                kids[kidCount].index = idx; kids[kidCount].x = (LONG)cx; kids[kidCount].y = (LONG)cy;
+                kids[kidCount].ours = isOurs; kids[kidCount].linklock = isLL;
+                kidCount++;
+            }
+        }
+
+        bool liveAll = true;
+        for (int li = 0; li < liveCount; li++) { if (!covered[li]) { liveAll = false; break; } }
+        if (!liveAll)
+        {
+            // A layout that names our slot but whose other entries do not line up with today's panels is
+            // still the one Windows may restore - measured 2026-12-03 20:41: after a boot the adapter's
+            // LUID is new, the key Windows wrote for that boot names the slot at its parked place
+            // (9600,0), and `seed` found NO layout matching the live rectangles, so it seeded nothing and
+            // the next arrival parked exactly where the last one did. Keep such a layout as a second
+            // choice and prefer one that matches, instead of refusing outright.
+            int child = -1, oldX = 0, oldY = 0;
+            for (int c = 0; c < kidCount && child < 0; c++)
+            {
+                if (kids[c].ours || (oursCount == 0 && kids[c].linklock && llCount == 1))
+                {
+                    child = kids[c].index; oldX = kids[c].x; oldY = kids[c].y;
+                }
+            }
+            if (child >= 0 && pendingCount < 4)
+            {
+                StringCchCopyW(pendingKey[pendingCount], ARRAYSIZE(pendingKey[0]), keyName);
+                pendingChild[pendingCount] = child;
+                pendingOldX[pendingCount] = oldX;
+                pendingOldY[pendingCount] = oldY;
+                pendingCount++;
+            }
+            RegCloseKey(hk);
+            continue;
+        }
+
+        keysMatched++;
+        if (oursCount == 0 && llCount != 1)
+        {
+            wprintf(L"  skipped a matching layout (%d LinkLock entries, none named for slot %d): "
+                    L"its names are stored abbreviated\n", llCount, slot);
+            RegCloseKey(hk);
+            continue;
+        }
+
+        for (int c = 0; c < kidCount; c++)
+        {
+            if (!kids[c].linklock) { continue; }
+            if (oursCount > 0 && !kids[c].ours) { continue; }
+            wchar_t sub[17000];
+            StringCchPrintfW(sub, ARRAYSIZE(sub), L"%s\\%02X", keyName, (unsigned)kids[c].index);
+            wprintf(L"  layout child %02X: (%ld,%ld) -> (%ld,%ld)%s\n", (unsigned)kids[c].index,
+                    kids[c].x, kids[c].y, px, py,
+                    (oursCount == 0) ? L"  (the only LinkLock entry in this layout)" : L"");
+            if (dry) { seeded++; continue; }
+            if (rf == nullptr) { rf = _wfopen(restorePath, L"a"); }
+            if (rf != nullptr)
+            {
+                fwprintf(rf, L"%s|%d|%ld|%ld\n", keyName, kids[c].index, kids[c].x, kids[c].y);
+            }
+            LSTATUS s1 = 0, s2 = 0;
+            if (SeedSetDword(cfg, sub, L"Position.cx", (DWORD)px, &s1) &&
+                SeedSetDword(cfg, sub, L"Position.cy", (DWORD)py, &s2))
+            {
+                seeded++;
+            }
+            else
+            {
+                accessDenied++;
+                wprintf(L"  HKLM\\%s\\%s denies writing Position: %lu (the setup wizard's "
+                        L"'display placement store' step grants it)\n",
+                        kCfgKeyPath, sub, (unsigned long)s1);
+            }
+        }
+        RegCloseKey(hk);
+    }
+    // Second choice: layouts that name this slot but describe a different panel arrangement. After a
+    // boot the adapter's LUID is new and Windows writes a fresh layout for it, so "match today's
+    // rectangles" alone seeded nothing at 20:41 while the layout naming slot 0 sat right there with its
+    // parked (9600,0). Patching that one is what changes the next arrival.
+    if (keysMatched == 0 && pendingCount > 0)
+    {
+        wprintf(L"no stored layout matches today's panel rectangles; seeding %d layout(s) that name "
+                L"slot %d anyway\n", pendingCount, slot);
+        for (int q = 0; q < pendingCount; q++)
+        {
+            wchar_t sub[17000];
+            StringCchPrintfW(sub, ARRAYSIZE(sub), L"%s\\%02X", pendingKey[q], (unsigned)pendingChild[q]);
+            wprintf(L"  layout child %02X: (%ld,%ld) -> (%ld,%ld)  [named for the slot, not for today's "
+                    L"panels]\n", (unsigned)pendingChild[q], pendingOldX[q], pendingOldY[q], px, py);
+            if (dry) { seeded++; continue; }
+            if (rf == nullptr) { rf = _wfopen(restorePath, L"a"); }
+            if (rf != nullptr)
+            {
+                fwprintf(rf, L"%s|%d|%ld|%ld\n", pendingKey[q], pendingChild[q],
+                         pendingOldX[q], pendingOldY[q]);
+            }
+            LSTATUS s1 = 0, s2 = 0;
+            if (SeedSetDword(cfg, sub, L"Position.cx", (DWORD)px, &s1) &&
+                SeedSetDword(cfg, sub, L"Position.cy", (DWORD)py, &s2))
+            {
+                seeded++;
+            }
+            else
+            {
+                accessDenied++;
+                wprintf(L"  HKLM\\%s\\%s denies writing Position: %lu\n", kCfgKeyPath, sub,
+                        (unsigned long)s1);
+            }
+        }
+    }
+
+    if (rf != nullptr) { fclose(rf); }
+    RegCloseKey(cfg);
+
+    wprintf(L"%d stored layout(s) match the live panels, %d saved place(s) %s\n",
+            keysMatched, seeded, dry ? L"would change" : L"changed");
+    if (seeded == 0)
+    {
+        wprintf(L"nothing was seeded: either no stored layout holds a LinkLock entry for this "
+                L"panel set, or the write was refused - the arrival will use Windows' own place\n");
+        return accessDenied ? 5 : 3;
+    }
+    return 0;
+}
+
 int DispMain(int argc, wchar_t** argv)
 {
     // argv[1] == "display"; verbs start at argv[2]
@@ -2413,6 +3523,11 @@ int DispMain(int argc, wchar_t** argv)
         wprintf(L"                                        that monitor's EDID, optionally with\n");
         wprintf(L"                                        LinkLock's identity in it (for 'set edid=F')\n");
         wprintf(L"  lkctl display place <targetId> <x> <y>    move one display's desktop rectangle\n");
+        wprintf(L"  lkctl display seed <targetId> <slot> [--dry] [--restore]\n");
+        wprintf(L"                                        write that panel's rectangle into the\n");
+        wprintf(L"                                        place a LinkLock slot arrives at, in the\n");
+        wprintf(L"                                        stored layout Windows restores for the\n");
+        wprintf(L"                                        live panel set (arrival is what pairs it).\n");
         wprintf(L"  lkctl display scale <targetId> [percent] [--no-toggle] [--registry]\n");
         wprintf(L"                                        show or set that monitor's Windows scale\n");
         wprintf(L"                                        (100, 125, 150, 175, 200), with the scale in\n");
@@ -2424,6 +3539,11 @@ int DispMain(int argc, wchar_t** argv)
         wprintf(L"                                        lists. A new LinkLock display arrives in\n");
         wprintf(L"                                        800x600 and only opens its scale ladder once\n");
         wprintf(L"                                        it is in the mode it was asked for.\n");
+        wprintf(L"  lkctl display clone <panelT> <linklockT> [--validate] [--allow-changes]\n");
+        wprintf(L"                                        clone a panel onto a LinkLock display: tries\n");
+        wprintf(L"                                        each request shape validate-first, keeps a\n");
+        wprintf(L"                                        result only if the pair is real and no panel\n");
+        wprintf(L"                                        moved, and saves it so Windows restores it\n");
         wprintf(L"  lkctl display pair <panelT> <mirrorT> [--validate]\n");
         wprintf(L"                                        drive the LinkLock monitor from the panel's\n");
         wprintf(L"                                        own surface: a real clone pair, with no\n");
@@ -2500,6 +3620,10 @@ int DispMain(int argc, wchar_t** argv)
         }
         return CmdDisplayEdid((UINT32)_wtoi(argv[3]), outFile, name, slot);
     }
+    if (wcscmp(verb, L"seed") == 0)
+    {
+        return CmdDisplaySeed(argc, argv);
+    }
     if (wcscmp(verb, L"place") == 0)
     {
         if (argc < 6)
@@ -2517,6 +3641,24 @@ int DispMain(int argc, wchar_t** argv)
             return 2;
         }
         return CmdDisplayOff((UINT32)_wtoi(argv[3]));
+    }
+    if (wcscmp(verb, L"clone") == 0)
+    {
+        // 0.2.0: the pairing verb the tray uses. Tries the clone shapes validate-first, applies and
+        // saves the first that Windows accepts, and keeps it only if the panel then shares its source
+        // with the LinkLock display and no panel moved; otherwise the previous layout is put back.
+        if (argc < 5)
+        {
+            wprintf(L"lkctl display clone <panelTargetId> <linklockTargetId> [--validate] [--allow-changes]\n");
+            return 2;
+        }
+        bool validateOnly = false, risky = false;
+        for (int i = 5; i < argc; i++)
+        {
+            if (wcscmp(argv[i], L"--validate") == 0) { validateOnly = true; }
+            if (wcscmp(argv[i], L"--allow-changes") == 0) { risky = true; }
+        }
+        return lkclone::CloneInto((UINT32)_wtoi(argv[3]), (UINT32)_wtoi(argv[4]), validateOnly, risky);
     }
     if (wcscmp(verb, L"pair") == 0)
     {
@@ -2536,16 +3678,23 @@ int DispMain(int argc, wchar_t** argv)
     {
         if (argc < 4)
         {
-            wprintf(L"lkctl display on <targetId> [--validate] [--allow-foreign]\n");
+            wprintf(L"lkctl display on <targetId> [--validate] [--allow-foreign] [--at x,y]\n");
             return 2;
         }
         bool validateOnly = false, allowForeign = false;
+        bool haveAt = false;
+        LONG atX = 0, atY = 0;
         for (int i = 4; i < argc; i++)
         {
             if (wcscmp(argv[i], L"--validate") == 0)      { validateOnly = true; }
             else if (wcscmp(argv[i], L"--allow-foreign") == 0) { allowForeign = true; }
+            else if (wcscmp(argv[i], L"--at") == 0 && i + 1 < argc)
+            {
+                if (swscanf(argv[i + 1], L"%ld,%ld", &atX, &atY) == 2) { haveAt = true; i++; }
+            }
         }
-        return CmdDisplayOn((UINT32)_wtoi(argv[3]), validateOnly, allowForeign);
+        return CmdDisplayOn((UINT32)_wtoi(argv[3]), validateOnly, allowForeign,
+                            haveAt, atX, atY);
     }
     if (wcscmp(verb, L"scale") == 0)
     {
@@ -2620,6 +3769,87 @@ int DispMain(int argc, wchar_t** argv)
     if (wcscmp(verb, L"sync") == 0)
     {
         return CmdDisplaySync();
+    }
+    if (wcscmp(verb, L"paths") == 0)
+    {
+        // lkctl display paths [target-id]
+        // One raw line per path-table row (optionally for one target), with the binding fields as
+        // the OS keeps them. This is what answers "does the row still carry a source after X?" -
+        // release's resurrection path depends on the answer, so it has to be checkable by hand.
+        UINT32 filter = (argc >= 4) ? (UINT32)_wtoi(argv[3]) : 0;
+        LK_TOPO all = {};
+        if (!LkQueryTopo(QDC_ALL_PATHS, &all)) { return 1; }
+        for (UINT32 i = 0; i < all.PathCount; i++)
+        {
+            const DISPLAYCONFIG_PATH_INFO& p = all.Paths[i];
+            if (filter != 0 && p.targetInfo.id != filter) { continue; }
+            wprintf(L"path[%u] flags=0x%04x t=%u tgtAdapter=%08x%08x tgtModeIdx=%u tgtStatus=0x%08x "
+                    L"srcId=0x%08x srcAdapter=%08x%08x srcModeIdx=%u srcStatus=0x%08x\n",
+                    i, p.flags, p.targetInfo.id,
+                    p.targetInfo.adapterId.HighPart, p.targetInfo.adapterId.LowPart,
+                    p.targetInfo.modeInfoIdx, p.targetInfo.statusFlags,
+                    p.sourceInfo.id, p.sourceInfo.adapterId.HighPart, p.sourceInfo.adapterId.LowPart,
+                    p.sourceInfo.modeInfoIdx, p.sourceInfo.statusFlags);
+            UINT32 sm = p.sourceInfo.modeInfoIdx;
+            if (sm < all.ModeCount && all.Modes[sm].infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE)
+            {
+                const DISPLAYCONFIG_SOURCE_MODE& s = all.Modes[sm].sourceMode;
+                wprintf(L"    srcMode %lux%lu at (%ld,%ld)\n", s.width, s.height, s.position.x, s.position.y);
+            }
+            UINT32 tm = p.targetInfo.modeInfoIdx;
+            if (tm < all.ModeCount && all.Modes[tm].infoType == DISPLAYCONFIG_MODE_INFO_TYPE_TARGET)
+            {
+                const DISPLAYCONFIG_VIDEO_SIGNAL_INFO& v = all.Modes[tm].targetMode.targetVideoSignalInfo;
+                wprintf(L"    tgtMode %ux%u@%u\n", v.activeSize.cx, v.activeSize.cy, RefreshHz(v));
+            }
+        }
+        LkFreeTopo(&all);
+        return 0;
+    }
+    if (wcscmp(verb, L"collide") == 0)
+    {
+        // lkctl display collide <panel-target-id> <mirror-target-id> [--validate]
+        if (argc < 5)
+        {
+            wprintf(L"usage: lkctl display collide <panel-target-id> <mirror-target-id> [--validate]\n");
+            return 2;
+        }
+        bool validateOnly = false;
+        for (int i = 5; i < argc; i++)
+        {
+            if (wcscmp(argv[i], L"--validate") == 0) { validateOnly = true; }
+        }
+        return CmdDisplayCollide((UINT32)_wtoi(argv[3]), (UINT32)_wtoi(argv[4]), validateOnly);
+    }
+    if (wcscmp(verb, L"takeover") == 0 || wcscmp(verb, L"release") == 0)
+    {
+        // lkctl display takeover <panel-target-id> <mirror-target-id> [--validate]
+        // lkctl display release  <panel-target-id> <mirror-target-id> [--validate]
+        if (argc < 5)
+        {
+            wprintf(L"usage: lkctl display %s <panel-target-id> <mirror-target-id> [--validate]\n",
+                    verb);
+            return 2;
+        }
+        bool validateOnly = false;
+        for (int i = 5; i < argc; i++)
+        {
+            if (wcscmp(argv[i], L"--validate") == 0) { validateOnly = true; }
+        }
+        if (wcscmp(verb, L"release") == 0)
+        {
+            return CmdDisplayRelease((UINT32)_wtoi(argv[3]), (UINT32)_wtoi(argv[4]), validateOnly);
+        }
+        // 0.1.7: takeover is refused. It holds the rectangle by switching the panel's own output
+        // off, which is a failure state for a product whose whole promise is a panel that keeps
+        // showing the picture. Nothing in LinkLock calls this any more; the refusal is here so a
+        // stale script, an old note or a copy-pasted probe cannot quietly put a panel dark again.
+        wprintf(L"takeover is refused from 0.1.7: it holds a rectangle by switching the panel's own "
+                L"output off,\n"
+                L"  and a dark panel behind a display is a FAILURE, not a fallback.\n"
+                L"  A LinkLock is Windows' clone pair instead: one surface, two paths, both live.\n"
+                L"  Ask for it with `lkctl display pair <panel-target-id> <mirror-target-id>`.\n");
+        return 3;
     }
     if (wcscmp(verb, L"keepawake") == 0)
     {

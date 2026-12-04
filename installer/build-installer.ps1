@@ -34,6 +34,20 @@ if (-not $Iscc)
 # vendored here any more. (An earlier pass shipped a Swedish .isl; the product is a general one,
 # not one company's Swedish tool, and that was dropped.)
 
+# The wizard's version and channel come out of app\version.h, not out of a second number maintained by
+# hand in the .iss. 0.1.1 shipped with the wizard saying one thing and lktray.exe another because both
+# had to be edited; parsing the one stamp here makes that impossible.
+$Stamp = Get-Content (Join-Path $Root 'app\version.h') -Raw
+$vm = [regex]::Match($Stamp, 'LK_VERSION_STRING\s+"([^"]+)"')
+$cm = [regex]::Match($Stamp, 'LK_CHANNEL_A\s+"([^"]+)"')
+if (-not $vm.Success -or -not $cm.Success)
+{
+    throw 'app\version.h carries no LK_VERSION_STRING / LK_CHANNEL_A to hand to the wizard'
+}
+$env:LK_VERSION_STRING = $vm.Groups[1].Value
+$env:LK_CHANNEL_A      = $cm.Groups[1].Value
+Write-Host "wizard version: $env:LK_VERSION_STRING ($env:LK_CHANNEL_A), read from app\version.h"
+
 Write-Host "compiler: $Iscc"
 Remove-Item $Log -Force -ErrorAction SilentlyContinue
 

@@ -16,7 +16,7 @@ CatalogFile = lkidd.cat
 PnPLockDown = 1
 ; Bump both the date and the version with every driver change: pnputil keeps the older package
 ; when the number does not move, and the tray's update path silently keeps running the old DLL.
-DriverVer   = 12/03/2026,0.1.0.1
+DriverVer   = 12/03/2026,0.2.0.0
 
 [Manufacturer]
 %ManufacturerName% = Standard,NTamd64

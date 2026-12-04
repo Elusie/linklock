@@ -26,6 +26,17 @@ struct Panel
     wchar_t enc[16] = L"";        // "RGB", "YCbCr 4:2:2", ...
     bool linklock = false;        // our own driver owns this target
     bool hasMode = false;
+    // Which desktop surface feeds this path: the source id and the adapter that owns it, as
+    // `lkctl display panels` prints them (source=/shared_with=, raw_paths.exe calls it cloneGroup).
+    // Two paths with the same (srcad,src) are ONE surface driving two displays - a mirror. This is
+    // the only honest test for "is this LinkLock display really mirrored with that panel": equal
+    // desktop rectangles is not, because a substituted display sits on the same rectangle with a
+    // surface of its own, and that is the shape 0.1.5 left a monitor dead-linked behind.
+    UINT32 src = 0xFFFFFFFF;      // 0xFFFFFFFF = the path has no source (no desktop area)
+    UINT32 srcad = 0;
+    // A remembered panel whose own output is off because its LinkLock display took the desktop
+    // rectangle. The panel is not on the desktop right now; the record is what keeps its mirror.
+    bool phantom = false;
 };
 
 // A driver slot: what we asked the LinkLock adapter to host, and what OS target it became.
@@ -72,6 +83,18 @@ struct Settings
     // `noLink` stays as the explicit off-mark, so a panel that comes back does not return by itself.
     UINT32 linked[16] = {};     // panels the user turned LinkLock on for, by target id
     int linkedCount = 0;
+    // Panels whose desktop rectangle is currently held over by their LinkLock display (the panel's
+    // output is off, the mirror stands in its space). `takenText` carries the rectangle as well -
+    // "id:x,y,rw,rh,w,h;..." - so a tray restart can rebuild the phantom panel without the panel
+    // being live, and the mirror is never mistaken for a stray.
+    UINT32 taken[16] = {};
+    int takenCount = 0;
+    wchar_t takenText[512] = L"";
+    // LinkLock for every real display is the default the product sells: the manual says LinkLock
+    // "automatically generates a virtual display for each screen". A fresh install therefore guards
+    // every panel without anybody clicking; `noLink` is the way a single display is switched off.
+    // `linked` stays for a display that was opted out and then asked for by name again.
+    int linkAllDisplay = 1;     // 1 = every real panel is guarded unless it is in noLink
 };
 
 // ------------------------------------------------------------ guard side (lktray.cpp)
@@ -83,10 +106,13 @@ void Log(const wchar_t* fmt, ...);
 bool RunLkctl(const wchar_t* args, wchar_t* out, size_t outChars, int* exitCode);
 UINT ReadPanels(Panel* out, UINT max);
 UINT ReadSlots(Slot* out, UINT max);
-const Panel* MirrorForMode(const Panel* panels, UINT count, UINT w, UINT h, long x, long y);
 const Panel* MirrorHoldingRect(const Panel* panels, UINT count, UINT w, UINT h, long x, long y);
-void EnsureMirrors(void);                 // one mirror per watched panel, where needed
-void LinkLockPanel(const Panel& panel);   // give this panel its mirror, on its rectangle
+void EnsureMirrors(void);                 // ask the engine for a pass and wait for it
+bool LinkLockRequested(UINT32 id);          // is LinkLock on for this panel (what was asked for)
+bool LinkLockLive(const Panel* panels, UINT count, UINT32 id);
+                                            // and is a LinkLock display really riding that panel?
+                                            // The window paints "on" only when both are true.
+void LinkLockPanel(const Panel& panel);       // make the request true for this panel
 void UnlinkPanel(UINT32 panelId);         // release the mirror that guards this panel
 bool CreateVirtualDisplays(int count, UINT w, UINT h, UINT refresh, int scalePercent,
                            wchar_t* note, size_t noteChars);  // add standalone monitors; note = why not
@@ -98,7 +124,7 @@ void SaveSettings(void);                  // write g_set back to lktray.ini
 extern bool g_view;                       // started as `lktray.exe --view`: look, never change
 bool AutoStartGet(void);                  // is there a per-user logon entry?
 void AutoStartSet(bool on);
-void Rebaseline(void);                    // the guard forgets what it watched and re-reads it
+void Rebaseline(void);                    // wake the engine (it looks again, does not wait)
 
 // ------------------------------------------------------------ window side (lkui.cpp)
 

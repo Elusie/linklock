@@ -154,6 +154,70 @@ if ($Mode -eq 'install')
         $out | ForEach-Object { Say "   $_" }
     }
 
+    Step 'keep the adapter loaded without anyone logging in' {
+        # The adapter is a software device: only a process can create its node, and creating one needs
+        # administrative rights. That left the product dead on its feet twice on 2026-12-03 - once when
+        # a user-mode driver crash reached its restart limit (event 10112) and the node simply was not
+        # there any more, and once after a reboot, because nothing recreated it. Every button then did
+        # nothing at all, and the user had no way to know that the only thing missing was an adapter.
+        #
+        # So the machine owns the adapter, not the window: a SYSTEM task runs `lkctl device ensure` every
+        # minute. It is idempotent (it opens the control interface first and does nothing when the
+        # adapter answers), it costs one short-lived process, and it runs whether or not anyone is
+        # logged on - so the driver is up at boot and comes back by itself after a crashed host.
+        $lkctl = Join-Path $AppDir 'lkctl.exe'
+        $tn = 'LinkLock-Ensure-Adapter'
+        # The short path, deliberately: {app} is 'C:\Program Files\LinkLock', and schtasks takes /tr as
+        # one string it splits itself - measured 2026-12-03 20:50:36, the quoted form came through as
+        # `ERROR: Invalid argument/option - 'Files\LinkLock\lkctl.exe device ensure'`, so no task was
+        # created and the fix looked applied while nothing had changed. A path with no spaces needs no
+        # quoting at all, and the check below makes a failed create a visible failure.
+        $short = $lkctl
+        try {
+            $fso = New-Object -ComObject Scripting.FileSystemObject
+            $short = $fso.GetFile($lkctl).ShortPath
+        } catch { Say '   (no short path available; using the long path)' }
+        Say "   task runs: $short device ensure"
+        & schtasks.exe /create /f /tn $tn /tr "$short device ensure" /sc minute /mo 1 `
+                       /ru SYSTEM /rl HIGHEST 2>&1 | ForEach-Object { Say "   $_" }
+        $check = & schtasks.exe /query /tn $tn 2>&1
+        if ($LASTEXITCODE -ne 0) {
+            $script:Failed = $true
+            $check | ForEach-Object { Say "   TASK NOT CREATED: $_" }
+        } else {
+            Say '   task created (SYSTEM, every minute)'
+            & schtasks.exe /run /tn $tn 2>&1 | ForEach-Object { Say "   $_" }
+        }
+    }
+
+    Step 'placement store permission' {
+        # WHERE an arriving display lands is not ours to decide: at arrival Windows restores each
+        # monitor's saved desktop place from HKLM\SYSTEM\CurrentControlSet\Control\GraphicsDrivers\
+        # Configuration. That store is the whole difference between a LinkLock display parking out in
+        # empty space and arriving on the panel so the OS clones it there by itself - `lkctl display
+        # seed` writes the panel's rectangle into it, and it is what a window click needs. The key
+        # denies even READS to an ordinary account, so the grant has to happen here, once.
+        #
+        # Scope: read and SetValue on that one key and its subkeys, for the account running this wizard
+        # (the account the tray agent runs in) - not for every user, not the whole GraphicsDrivers tree.
+        # The DACL that was there before is saved next to the log and put back on uninstall.
+        $cfg = 'HKLM:\SYSTEM\CurrentControlSet\Control\GraphicsDrivers\Configuration'
+        if (-not (Test-Path $cfg)) { Say "   $cfg is not here; nothing to grant"; return }
+        $aclFile = Join-Path $DataDir 'placement-store-acl.txt'
+        if (-not (Test-Path $aclFile)) {
+            Set-Content -Path $aclFile -Value (Get-Acl $cfg).Sddl -Encoding ascii
+            Say "   previous DACL saved to $aclFile"
+        }
+        $me = [Security.Principal.WindowsIdentity]::GetCurrent()
+        $acl = Get-Acl $cfg
+        $rule = New-Object Security.AccessControl.RegistryAccessRule(
+            $me.User, 'ReadKey,SetValue,CreateSubKey,QueryValues,EnumerateSubKeys',
+            'ContainerInherit','None','Allow')
+        $acl.SetAccessRule($rule)
+        Set-Acl -Path $cfg -AclObject $acl
+        Say "   read and SetValue granted to $($me.User.Value) on $cfg"
+    }
+
     # The device has to be down before its package is deleted. pnputil /delete-driver /uninstall /force
     # on a running adapter takes WUDFHost down with it: heap corruption (c0000374), one WER AppCrash and
     # a pair of System events 10111/10120 per occurrence, measured on this machine 2026-12-03 while the
@@ -200,6 +264,9 @@ if ($Mode -eq 'install')
                 & pnputil.exe /remove-device $d.InstanceId 2>&1 | ForEach-Object { Say "   $_" }
             }
             & (Join-Path $AppDir 'lkctl.exe') device add --persist --seconds 2 2>&1 | ForEach-Object { Say "   $_" }
+            # 0.2.1: a node created right after the old one was removed can sit unconfigured until PnP
+            # re-enumerates (measured 2026-12-03 23:53: the adapter only answered after this scan).
+            & pnputil.exe /scan-devices 2>&1 | ForEach-Object { Say "   $_" }
         }
 
         Step 'verify the device' {
@@ -242,7 +309,59 @@ if ($Mode -eq 'uninstall')
         Start-Sleep -Milliseconds 500
     }
 
+    Step 'put the placement store DACL back' {
+        # Undo the grant the install half made. What the store RECORDED is left alone: those saved
+        # desktop places are Windows' data about the monitors, and clearing them would move the real
+        # panels' layouts on the next logon.
+        $cfg = 'HKLM:\SYSTEM\CurrentControlSet\Control\GraphicsDrivers\Configuration'
+        $aclFile = Join-Path $DataDir 'placement-store-acl.txt'
+        if (-not (Test-Path $cfg)) { Say '   placement store is not here; nothing to restore'; return }
+        if (-not (Test-Path $aclFile)) { Say '   no saved DACL; leaving the placement store as it is'; return }
+        try {
+            $sec = New-Object Security.AccessControl.RegistrySecurity
+            $sec.SetSecurityDescriptorSddlForm((Get-Content $aclFile -First 1))
+            Set-Acl -Path $cfg -AclObject $sec
+            Say '   placement store DACL restored to what the install found'
+        } catch { Say "   could not restore the DACL: $_" }
+    }
+
+    Step 'stop the task that keeps the adapter' {
+        # Has to come BEFORE the device node is removed: while this task lives it recreates the adapter
+        # within a minute, so an uninstall that removes the node would be fighting its own watchdog.
+        & schtasks.exe /delete /f /tn 'LinkLock-Ensure-Adapter' 2>&1 | ForEach-Object { Say "   $_" }
+    }
+
+    Step 'release every LinkLock display' {
+        # The wanted set has to be empty BEFORE the device node goes. Windows keeps the monitor
+        # topology of an adapter it has seen, and an adapter that is removed while it still holds
+        # monitors is how a later install starts with displays nobody asked for. `clear` empties the
+        # driver's wanted set; an empty wanted set has nothing left to put back.
+        $ctl = Join-Path $AppDir 'lkctl.exe'
+        if (Test-Path $ctl) { & $ctl clear 2>&1 | ForEach-Object { Say "   $_" } }
+        else { Say '   lkctl.exe is not here; the adapter keeps what it holds' }
+    }
+
+    Step 'forget the stored choices' {
+        # Uninstall then install has to start at 0. The per-user settings file carries which displays
+        # were LinkLock on, and an install that finds it comes up guarding them again.
+        $dir = Join-Path $env:LOCALAPPDATA 'LinkLock'
+        if (Test-Path $dir) {
+            Remove-Item -Path $dir -Recurse -Force -ErrorAction Continue
+            Say "   removed $dir"
+        } else { Say "   no settings in $dir" }
+        if (Test-Path 'HKCU:\Software\LinkLock') {
+            Remove-Item -Path 'HKCU:\Software\LinkLock' -Recurse -Force -ErrorAction Continue
+            Say '   removed HKCU\Software\LinkLock'
+        }
+    }
+
     Step 'remove the device node' {
+        # 0.2.1: the node is parent-present (device add --persist), so pnputil alone only removes it
+        # until the next enumeration (measured 2026-12-04: back, driverless, problem 28). Reset its
+        # lifetime first; pnputil then catches whatever is left.
+        $lk = Join-Path $AppDir 'lkctl.exe'
+        if (Test-Path $lk) { & $lk device remove 2>&1 | ForEach-Object { Say "   $_" } }
+        Start-Sleep -Seconds 2
         foreach ($d in Lkidd-Devices)
         {
             Say "   removing $($d.InstanceId)"
@@ -276,8 +395,10 @@ if ($Mode -eq 'uninstall')
     Step 'remove the registry key and the log directory' {
         if (Test-Path 'HKLM:\SOFTWARE\LinkLock')
         {
-            Remove-Item 'HKLM:\SOFTWARE\LinkLock' -Recurse -Force
-            Say '   HKLM\SOFTWARE\LinkLock removed'
+            # 0.2.1: PowerShell's Remove-Item is refused here ("Requested registry access is not allowed",
+            # reported against HKLM\SOFTWARE itself, measured 2026-12-04); reg.exe deletes it.
+            & reg.exe delete 'HKLM\SOFTWARE\LinkLock' /f 2>&1 | ForEach-Object { Say "   $_" }
+            Say "   HKLM\SOFTWARE\LinkLock removed: $(-not (Test-Path 'HKLM:\SOFTWARE\LinkLock'))"
         }
     }
 }

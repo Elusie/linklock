@@ -584,7 +584,11 @@ static void DrawCanvas(HDC dc, const RECT& area)
         bool linked = false;
         if (!p.linklock)
         {
-            linked = (MirrorHoldingRect(gPanels, gPanelCount, p.w, p.h, p.x, p.y) != nullptr);
+            // Two questions, both needed: did the user ask for LinkLock here, and is a LinkLock
+            // display really riding this panel right now? A stored request the driver cannot back is
+            // not a link, and the tile must not claim one (measured 14:10: 'linked=37121' in the ini
+            // against 0 slots painted this tile 'LinkLock on').
+            linked = LinkLockRequested(p.id) && LinkLockLive(gPanels, gPanelCount, p.id);
         }
 
         bool hover = (slot == gHoverTile);
@@ -717,6 +721,14 @@ static int DetailRow(HDC dc, int x, int w, int y, const wchar_t* label, const wc
 
 // -------------------------------------------------------------- the pages
 
+// Is a LinkLock display attached to this panel's desktop rectangle at this moment? Windows decides
+// that on its own when the modes match, and it changes as a panel sleeps, is unplugged or is being
+// re-modelled, so it is a detail about the moment - the LinkLock state itself is LinkLockRequested.
+static bool MirrorOnRectHere(const Panel* p)
+{
+    return MirrorHoldingRect(gPanels, gPanelCount, p->w, p->h, p->x, p->y) != nullptr;
+}
+
 static void DrawLinkPage(HDC dc)
 {
     DrawCanvas(dc, gCanvas);
@@ -772,25 +784,55 @@ static void DrawLinkPage(HDC dc)
         Chip(dc, x, y, L"virtual display", Mix(Accent(), gPal.panel, 76), Accent(), gPal.accentText);
         y += S(gUi, 26);
         Text(dc, x, y, w, gFontSmall, ink, DT_LEFT | DT_WORDBREAK,
-             L"This is a virtual display. It is what keeps this desktop area - and the windows on "
-             L"it - alive while a real panel has no link.");
-    }
-    else if (gSelMirrorId != 0)
-    {
-        Chip(dc, x, y, L"LinkLock on", Mix(Accent(), gPal.panel, 80), Accent(), gPal.accentText);
-        y += S(gUi, 26);
-        StringCchPrintfW(line, ARRAYSIZE(line),
-                         L"A virtual display (id %u) holds this area, so the windows here survive "
-                         L"the panel losing its link.", gSelMirrorId);
-        Text(dc, x, y, w, gFontSmall, ink, DT_LEFT | DT_WORDBREAK, line);
+             L"This is a LinkLock display: it is mirrored with a real screen, so the two share one "
+             L"desktop surface and show the same picture. While that pair holds, this area keeps its "
+             L"windows when the screen sleeps, is switched off or loses its cable. A LinkLock display "
+             L"that is paired with nothing is released, never left standing on the desktop.");
     }
     else
     {
-        Chip(dc, x, y, L"LinkLock off", Mix(gPal.panel, gPal.bg, 45), gPal.panelEdge, gPal.muted);
-        y += S(gUi, 26);
-        Text(dc, x, y, w, gFontSmall, gPal.muted, DT_LEFT | DT_WORDBREAK,
-             L"Turning LinkLock on for this display puts a virtual display of the same size at "
-             L"this position.");
+        // One state for the tile, the chip, the paragraph and the button: asked for AND really
+        // attached. 'Asked for' alone used to be enough, which is how a stored request against an
+        // empty adapter read as 'LinkLock on' with nothing behind it.
+        bool asked = LinkLockRequested(p->id);
+        bool on = asked && LinkLockLive(gPanels, gPanelCount, p->id);
+        if (on)
+        {
+            Chip(dc, x, y, L"LinkLock on", Mix(Accent(), gPal.panel, 80), Accent(), gPal.accentText);
+            y += S(gUi, 26);
+            StringCchCopyW(line, ARRAYSIZE(line),
+                           L"A LinkLock display of this size is mirrored with this screen: one "
+                           L"surface, both showing the same picture. If this screen sleeps or is "
+                           L"unplugged, the area stays and the windows here stay where they are.");
+            if (MirrorOnRectHere(p))
+            {
+                StringCchCatW(line, ARRAYSIZE(line), L" Right now one is attached to this area.");
+            }
+            Text(dc, x, y, w, gFontSmall, ink, DT_LEFT | DT_WORDBREAK, line);
+        }
+        else
+        {
+            Chip(dc, x, y, asked ? L"LinkLock not attached" : L"LinkLock off",
+                 Mix(gPal.panel, gPal.bg, 45), gPal.panelEdge, gPal.muted);
+            y += S(gUi, 26);
+            if (asked)
+            {
+                // The request is stored and the driver has nothing on this area. Say which of the
+                // two it is rather than let the card look switched on.
+                Text(dc, x, y, w, gFontSmall, gPal.muted, DT_LEFT | DT_WORDBREAK,
+                     L"A LinkLock display for this screen was asked for, but nothing is attached to "
+                     L"this area right now. The agent is putting that right; turning LinkLock on asks "
+                     L"again at once, and if it cannot be attached this screen stays off.");
+            }
+            else
+            {
+                Text(dc, x, y, w, gFontSmall, gPal.muted, DT_LEFT | DT_WORDBREAK,
+                     L"Turning LinkLock on mirrors a LinkLock display of the same size with this "
+                     L"screen - one surface, both showing the same picture - so that when this screen "
+                     L"sleeps or is unplugged the area survives and the windows on it keep their "
+                     L"place.");
+            }
+        }
     }
 }
 
@@ -1464,7 +1506,11 @@ static void Layout(HWND h)
 
         const Panel* p = Selected();
         bool physical = (p != nullptr) && !p->linklock;
-        bool linked = physical && (gSelMirrorId != 0);
+        // The button follows the request AND what the driver can back it with: a panel whose stored
+        // request has no display behind it shows 'Turn LinkLock on', because that is the truth about
+        // the desktop and the click is the retry.
+        bool linked = physical && LinkLockRequested(gSelId) &&
+                      LinkLockLive(gPanels, gPanelCount, gSelId);
         Place(h, IDC_BTN_LINK, bx, by, bw, bh, physical && !linked);
         Place(h, IDC_BTN_UNLINK, bx, by, bw, bh, linked);
         Place(h, IDC_BTN_UNLINKALL, bx, by + bh + S(h, 10), bw, bh, true);
@@ -1545,14 +1591,17 @@ static void RunOp(HWND h, Op op)
     const Panel* p = Selected();
     const wchar_t* who = (p != nullptr && p->name[0]) ? p->name : L"display";
     UINT picked = (p != nullptr) ? p->id : 0;
+    UINT pickedW = (p != nullptr) ? p->w : 0, pickedH = (p != nullptr) ? p->h : 0;
 
     if (op == Op::UnlinkAll)
     {
         // The one action here that can move windows the user did not mean to move: every guarded
-        // desktop area goes at once. Worth a sentence before it happens.
+        // desktop area goes at once. Worth a sentence before it happens - and the sentence has to say
+        // that the requests go too, because that is what keeps them from coming back on their own.
         if (MessageBoxW(h, L"Remove every virtual display?\n\n"
                            L"Guarded desktop areas are released and their windows move to the "
-                           L"screens that remain. The panels themselves are untouched.",
+                           L"screens that remain. LinkLock is also switched off for every display, so "
+                           L"nothing is rebuilt afterwards; 'Turn LinkLock on' starts one again.",
                         L"LinkLock", MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2) != IDOK)
         {
             for (int i = 0; i < 5; i++) { EnableWindow(GetDlgItem(h, ids[i]), TRUE); }
@@ -1615,11 +1664,18 @@ static void RunOp(HWND h, Op op)
     switch (op)
     {
     case Op::Link:
-        if (gSelMirrorId != 0)
+    {
+        // Read back what the desktop really did: is LinkLock asked for on this panel AND is a
+        // LinkLock display riding this panel's rectangle now? "A display of that size exists
+        // somewhere" is not the promise - a parked one is the second canvas she complained about.
+        bool on = LinkLockRequested(picked);
+        bool have = LinkLockLive(gPanels, gPanelCount, picked);
+        if (on && have)
         {
             StringCchPrintfW(status, ARRAYSIZE(status),
-                             L"LinkLock on for %s - virtual display t=%u holds this area.",
-                             who, gSelMirrorId);
+                             L"LinkLock is on for %s - a LinkLock display of %ux%u is mirrored with "
+                             L"it, so this area keeps its windows when the screen drops out.",
+                             who, pickedW, pickedH);
         }
         else
         {
@@ -1627,12 +1683,14 @@ static void RunOp(HWND h, Op op)
                              L"LinkLock could not be turned on for %s - see lktray.log.", who);
         }
         break;
+    }
     case Op::Unlink:
         StringCchPrintfW(status, ARRAYSIZE(status), L"LinkLock off for %s.", who);
         break;
     case Op::UnlinkAll:
         StringCchPrintfW(status, ARRAYSIZE(status),
-                         L"Every virtual display was removed; the panels keep their own areas.");
+                         L"Every virtual display was removed, and LinkLock is off for every display - "
+                         L"'Turn LinkLock on' starts one again.");
         break;
     case Op::Release:
         StringCchPrintfW(status, ARRAYSIZE(status), L"Virtual display t=%u was removed.", picked);

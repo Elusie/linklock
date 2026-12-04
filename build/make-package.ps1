@@ -3,15 +3,15 @@
 # build.ps1 produces out\lkidd.dll unsigned. Windows refuses to load an unsigned UMDF driver,
 # so the same chain install-admin.ps1 uses for a local machine is produced here for everyone:
 #
-#   repo-key\linklock-test.pfx   self-signed code signing certificate + private key (in the repo)
+#   repo-key\linklock-test.pfx   self-signed code signing certificate + private key (git-ignored, never published)
 #   dist\driver\lkidd.dll        signed adapter binary
 #   dist\driver\lkidd.inf        the .inf from out\
 #   dist\driver\lkidd.cat        catalogue, made by inf2cat over the .inf + signed files, signed
 #   dist\driver\linklock-test.cer public half of the certificate; the installer trusts it
 #
-# The certificate is published together with its password on purpose: it is a throwaway test
-# certificate, not a security boundary. Anyone can rebuild byte-comparable packages with it, and
-# the only trust it gets is the one the installer explicitly imports on the target machine.
+# The private key and its password stay on the machine that builds releases: the installer imports
+# the public half into LocalMachine\Root, so anyone holding the key could sign code that every machine
+# with LinkLock installed trusts. A fresh clone has no key, and the first run here creates one.
 #
 # Run:  powershell -NoProfile -ExecutionPolicy Bypass -File build\make-package.ps1
 # Nothing here needs administrator rights (the certificate lives in the current user's store
