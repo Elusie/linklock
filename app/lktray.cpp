@@ -649,6 +649,7 @@ struct SlotMem
     bool noEdid = false;           // the generated EDID was refused once: this slot arrives without
     ULONGLONG used = 0;            // seconds since 1601 when the panel was last linked
     wchar_t name[64] = L"";        // the panel's name, for the log and the ini reader
+    UINT32 ident = 0;              // the EDID serial this slot's monitor carries (0.2.4), see MakeIdent
 };
 static SlotMem gMem[kVirtSlotBase];
 static bool gVirtNoEdid[kVirtMax] = {};
@@ -679,6 +680,31 @@ static ULONGLONG NowSeconds(void)
     return u.QuadPart / 10000000ull;
 }
 
+// The identity a LinkLock monitor carries: its EDID serial number and serial string. Windows keys its
+// display database on the monitors' identities, and replays a saved clone pairing whenever the same
+// set of identities comes back. Up to 0.2.3 the identity followed the slot number (serial
+// 0x4C4B0000+slot), so "LinkLock 1" was the same monitor to Windows whichever panel it was made for:
+// after slot 0 had once been paired with the right Samsung, a slot 0 made for the left one arrived
+// already paired with the right one (0.2.3 report: tagged t=0x0F000100 sharing t=37123's source), and
+// no clone request can move a display that is already in another pair. Now each slot gets a fresh
+// identity when it is given to a panel, and a new one when Windows pairs it with a screen LinkLock is
+// not on for - a set of identities Windows has never seen arrives extended, and the app's own clone
+// request decides the pair (and saves it, so the next arrival is paired right by Windows itself).
+static UINT32 MakeIdent(UINT32 panel)
+{
+    static UINT32 bump = 0;
+    LARGE_INTEGER qpc;
+    QueryPerformanceCounter(&qpc);
+    UINT32 h = 2166136261u;
+    const UINT32 parts[4] = { panel, (UINT32)qpc.LowPart, (UINT32)qpc.HighPart, ++bump };
+    for (UINT32 v : parts)
+    {
+        for (int i = 0; i < 4; i++) { h = (h ^ ((v >> (8 * i)) & 0xFF)) * 16777619u; }
+    }
+    if ((h & 0xFFFF0000u) == 0x4C4B0000u || h == 0) { h ^= 0x5A5A5A5Au; }   // never an old slot identity
+    return h;
+}
+
 static CloneTry* TryFor(UINT32 panel)
 {
     for (int i = 0; i < gTryCount; i++) { if (gTry[i].panel == panel) { return &gTry[i]; } }
@@ -698,8 +724,11 @@ static void ResetTry(UINT32 panel)
 
 // ------------------------------------------------ the pairing memory ([pairs] in lktray.ini)
 
+static void SaveMemory(void);
+
 static void LoadMemory(void)
 {
+    bool fresh = false;
     for (int s = 0; s < kVirtSlotBase; s++)
     {
         wchar_t key[16];
@@ -709,7 +738,8 @@ static void LoadMemory(void)
         SlotMem m;
         unsigned id = 0, w = 0, h = 0, hz = 0, cw = 0, ch = 0, ne = 0;
         unsigned long long used = 0;
-        if (swscanf_s(raw, L"%u,%u,%u,%u,%u,%u,%u,%llu", &id, &w, &h, &hz, &cw, &ch, &ne, &used) >= 4 &&
+        unsigned ident = 0;
+        if (swscanf_s(raw, L"%u,%u,%u,%u,%u,%u,%u,%llu,%x", &id, &w, &h, &hz, &cw, &ch, &ne, &used, &ident) >= 4 &&
             id != 0)
         {
             m.panel = (UINT32)id;
@@ -717,12 +747,22 @@ static void LoadMemory(void)
             m.cmW = cw; m.cmH = ch;
             m.noEdid = (ne != 0);
             m.used = used;
+            m.ident = (UINT32)ident;
+            if (m.ident == 0)
+            {
+                // Written by 0.2.2/0.2.3: those identities may have pairings in Windows' database that
+                // belong to another panel, so the slot starts over with one of its own.
+                m.ident = MakeIdent(m.panel);
+                fresh = true;
+            }
             const wchar_t* bar = wcschr(raw, L'|');
             if (bar != nullptr) { StringCchCopyW(m.name, ARRAYSIZE(m.name), bar + 1); }
-            Log(L"memory: slot %d belongs to %s (t=%u, %ux%u@%u)", s, m.name, m.panel, m.w, m.h, m.hz);
+            Log(L"memory: slot %d belongs to %s (t=%u, %ux%u@%u, identity %08X)", s, m.name, m.panel, m.w,
+                m.h, m.hz, m.ident);
         }
         gMem[s] = m;
     }
+    if (fresh) { SaveMemory(); }
 }
 
 static void SaveMemory(void)
@@ -739,8 +779,8 @@ static void SaveMemory(void)
             continue;
         }
         wchar_t val[200];
-        StringCchPrintfW(val, ARRAYSIZE(val), L"%u,%u,%u,%u,%u,%u,%u,%llu|%s", m.panel, m.w, m.h, m.hz,
-                         m.cmW, m.cmH, m.noEdid ? 1u : 0u, (unsigned long long)m.used, m.name);
+        StringCchPrintfW(val, ARRAYSIZE(val), L"%u,%u,%u,%u,%u,%u,%u,%llu,%08X|%s", m.panel, m.w, m.h, m.hz,
+                         m.cmW, m.cmH, m.noEdid ? 1u : 0u, (unsigned long long)m.used, m.ident, m.name);
         WritePrivateProfileStringW(L"pairs", key, val, g_ini);
     }
 }
@@ -780,6 +820,7 @@ static int AssignSlot(UINT32 panel, const UINT32* linked, int linkedCount, UINT3
     }
     gMem[s] = SlotMem();
     gMem[s].panel = panel;
+    gMem[s].ident = MakeIdent(panel);
     *recreate |= (1u << s);
     return s;
 }
@@ -815,7 +856,8 @@ static void PanelSizeCm(const Panel& p, UINT* cmW, UINT* cmH)
 // first detailed timing - LkParseMonitorDescription in the driver reads exactly that one - and the
 // name "LinkLock N". Reduced blanking keeps the pixel clock inside the 16-bit field; a mode that
 // still does not fit (7680 wide, 4K above ~120 Hz) gets no EDID at all.
-static bool BuildEdid(BYTE e[128], UINT slot, UINT w, UINT h, UINT hz, UINT cmW, UINT cmH, const wchar_t* name)
+static bool BuildEdid(BYTE e[128], UINT slot, UINT32 ident, UINT w, UINT h, UINT hz, UINT cmW, UINT cmH,
+                      const wchar_t* name)
 {
     memset(e, 0, 128);
     if (hz < 20 || hz > 240 || w == 0 || h == 0 || w > 4095 || h > 4095) { return false; }
@@ -824,7 +866,7 @@ static bool BuildEdid(BYTE e[128], UINT slot, UINT w, UINT h, UINT hz, UINT cmW,
     memcpy(e, header, 8);
     e[8] = 0x31; e[9] = 0x8B;                              // "LLK"
     const UINT product = 0x4C00u + slot;
-    const UINT serial = 0x4C4B0000u + slot;
+    const UINT serial = (ident != 0) ? ident : 0x4C4B0000u + slot;   // MakeIdent; virtual displays keep the slot
     e[10] = (BYTE)(product & 0xFF); e[11] = (BYTE)(product >> 8);
     e[12] = (BYTE)(serial & 0xFF); e[13] = (BYTE)((serial >> 8) & 0xFF);
     e[14] = (BYTE)((serial >> 16) & 0xFF); e[15] = (BYTE)(serial >> 24);
@@ -880,7 +922,8 @@ static bool BuildEdid(BYTE e[128], UINT slot, UINT w, UINT h, UINT hz, UINT cmW,
     };
     text(90, 0xFC, name);
     wchar_t sn[16];
-    StringCchPrintfW(sn, ARRAYSIZE(sn), L"LLK-%04X", product);
+    if (ident != 0) { StringCchPrintfW(sn, ARRAYSIZE(sn), L"LL%08X", ident); }
+    else { StringCchPrintfW(sn, ARRAYSIZE(sn), L"LLK-%04X", product); }
     text(108, 0xFF, sn);
 
     e[126] = 0;                                            // no extension blocks
@@ -906,7 +949,7 @@ static UINT32 Fnv(const BYTE* p, size_t n, UINT32 h)
 
 // Writes the slot's EDID file (only when its bytes change) and returns its path, or "" when the slot
 // arrives without one. *key gets the identity the slot is made with: mode plus EDID bytes.
-static void PrepareIdentity(UINT slot, UINT w, UINT h, UINT hz, UINT cmW, UINT cmH, bool noEdid,
+static void PrepareIdentity(UINT slot, UINT32 ident, UINT w, UINT h, UINT hz, UINT cmW, UINT cmH, bool noEdid,
                             const wchar_t* name, wchar_t* path, size_t pathChars, UINT32* key)
 {
     UINT32 k = 2166136261u;
@@ -915,7 +958,7 @@ static void PrepareIdentity(UINT slot, UINT w, UINT h, UINT hz, UINT cmW, UINT c
     path[0] = L'\0';
 
     BYTE e[128];
-    if (!noEdid && BuildEdid(e, slot, w, h, hz, cmW, cmH, name))
+    if (!noEdid && BuildEdid(e, slot, ident, w, h, hz, cmW, cmH, name))
     {
         EdidPath(slot, path, pathChars);
         BYTE have[128];
@@ -938,7 +981,8 @@ static void PrepareIdentity(UINT slot, UINT w, UINT h, UINT hz, UINT cmW, UINT c
             }
             else
             {
-                Log(L"edid: generated %s (%ux%u@%u, %ux%u cm, '%s')", path, w, h, hz, cmW, cmH, name);
+                Log(L"edid: generated %s (%ux%u@%u, %ux%u cm, '%s', serial %08X)", path, w, h, hz, cmW, cmH,
+                    name, ident);
             }
         }
         if (path[0] != L'\0') { k = Fnv(e, 128, k); }
@@ -1264,7 +1308,8 @@ static void Reconcile(const wchar_t* why)
                 e.w = m.w; e.h = m.h; e.hz = m.hz ? m.hz : 60;
                 e.mirror = true;
                 StringCchPrintfW(e.name, ARRAYSIZE(e.name), L"LinkLock %d", s + 1);
-                PrepareIdentity(e.slot, e.w, e.h, e.hz, m.cmW, m.cmH, m.noEdid, e.name, e.edid, ARRAYSIZE(e.edid), &e.key);
+                PrepareIdentity(e.slot, m.ident, e.w, e.h, e.hz, m.cmW, m.cmH, m.noEdid, e.name, e.edid,
+                                ARRAYSIZE(e.edid), &e.key);
             }
             for (int j = 0; j < virtN && n < 16; j++)
             {
@@ -1275,7 +1320,7 @@ static void Reconcile(const wchar_t* why)
                 // A standalone display has no panel to copy a size from: 96 pixels per inch, which is
                 // what makes Windows recommend 100 % - the page sets the scale it was asked for.
                 UINT cmW = (e.w * 254u) / 9600u, cmH = (e.h * 254u) / 9600u;
-                PrepareIdentity(e.slot, e.w, e.h, e.hz, cmW, cmH, gVirtNoEdid[j], e.name, e.edid, ARRAYSIZE(e.edid), &e.key);
+                PrepareIdentity(e.slot, 0, e.w, e.h, e.hz, cmW, cmH, gVirtNoEdid[j], e.name, e.edid, ARRAYSIZE(e.edid), &e.key);
             }
         }
         if (memChanged) { SaveMemory(); }
@@ -1397,6 +1442,44 @@ static void Reconcile(const wchar_t* why)
                     again = true;
                     continue;
                 }
+                // The slot's display already rides another screen. If LinkLock is on for that one, the
+                // next round's AdoptPairs hands the slot over; if it is not, Windows replayed a pairing
+                // from its database that nobody asked for, and no clone request can take a display out
+                // of a pair. The slot is made again under a new identity, which arrives unpaired.
+                const Panel* stranger = nullptr;
+                for (UINT k = 0; k < pc && stranger == nullptr; k++)
+                {
+                    if (panels[k].id != p->id && MirroredWith(*row, panels[k])) { stranger = &panels[k]; }
+                }
+                if (stranger != nullptr)
+                {
+                    if (IsLinkedIn(linked, linkedCount, stranger->id)) { again = true; continue; }
+                    EnterCriticalSection(&gState);
+                    int tries = 0;
+                    if (t != nullptr)
+                    {
+                        tries = ++t->fails;
+                        if (tries > 3) { t->gaveUp = true; }
+                    }
+                    LeaveCriticalSection(&gState);
+                    if (tries > 3)
+                    {
+                        Log(L"engine: LinkLock %d keeps arriving paired with %s (t=%u) instead of %s - it is "
+                            L"taken out until LinkLock is turned on again", s + 1, stranger->name, stranger->id,
+                            p->name);
+                    }
+                    else
+                    {
+                        gMem[s].ident = MakeIdent(id);
+                        SaveMemory();
+                        Log(L"engine: Windows paired LinkLock %d with %s (t=%u), which LinkLock is not on for - "
+                            L"it is made again under a new identity (%08X) to be paired with %s", s + 1,
+                            stranger->name, stranger->id, gMem[s].ident, p->name);
+                    }
+                    again = true;
+                    changed = true;
+                    continue;
+                }
                 if (GetTickCount64() < copy.next) { continue; }
 
                 wchar_t args[96];
@@ -1419,7 +1502,10 @@ static void Reconcile(const wchar_t* why)
                 // Nor is a slot whose display already mirrors some other screen: removing it would
                 // drop that screen's protection.
                 bool rowBusy = false;
-                for (UINT k = 0; r2 != nullptr && k < cc && !rowBusy; k++) { rowBusy = MirroredWith(*r2, check[k]); }
+                for (UINT k = 0; r2 != nullptr && k < cc && !rowBusy; k++)
+                {
+                    rowBusy = MirroredWith(*r2, check[k]) && IsLinkedIn(linked, linkedCount, check[k].id);
+                }
                 EnterCriticalSection(&gState);
                 if (t != nullptr)
                 {

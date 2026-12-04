@@ -8,6 +8,42 @@ disagreeing precisely because someone had to edit both). The other number, `Driv
 number HAS moved takes the adapter down once, so an app-only release deliberately ships the driver
 package unchanged and `lkctl version` prints both numbers.
 
+## alpha 0.2.4 - every LinkLock display has its own identity, and a smoother window
+
+`dist\LinkLock-Setup-0.2.4-alpha.exe`. Driver package unchanged (`DriverVer 12/03/2026,0.2.0.0`): app only.
+
+Report on 0.2.3: LinkLock turned on for the leftmost Samsung, but Windows mirrored the new LinkLock
+display onto the *right* Samsung, and the app never acknowledged any LinkLock. The log and Windows'
+display database said why:
+
+- The LinkLock monitor's identity came from its slot number (EDID serial `0x4C4B0000+slot`, serial
+  string `LLK-4C00`). Windows keys its saved display arrangements on the monitors' identities, and it
+  still had the 0.2.2 test's entry pairing `LLK4C00` with the right Samsung
+  (`SAM7692HK2L100033*LLK4C00...` in `GraphicsDrivers\Configuration`). A slot 0 made for the left
+  Samsung was the same monitor to Windows, so it arrived already paired with the right one (tagged
+  `t=0x0F000100` sharing t=37123's source).
+- A display that is already in a clone pair cannot be put in another one: every `display clone` shape
+  answered "not buildable here" / 87 / 31, the engine retried with back-off forever, and the window
+  said "LinkLock not attached".
+
+Fixed in `app\lktray.cpp`:
+
+- **Each slot carries its own identity** (`MakeIdent`): a fresh EDID serial and serial string
+  (`LLxxxxxxxx`) whenever the slot is given to a panel, saved as the 9th field of the `[pairs]` line.
+  Memory written by 0.2.2/0.2.3 gets a fresh identity on the first start, so old database entries no
+  longer match. A set of identities Windows has never seen arrives extended, the app's clone request
+  decides the pair, and Windows saves *that* pairing for the next time.
+- **A LinkLock display that Windows pairs with a screen LinkLock is not on for is made again under a
+  new identity** (up to three times, then it is taken out until LinkLock is turned on again). A pair
+  with another *linked* screen is still adopted as in 0.2.3.
+
+The window (`app\lkui.cpp`) is drawn with Direct2D and DirectWrite instead of GDI: anti-aliased
+rounded shapes and text, soft shadows instead of the solid offset slab, a gap between neighbouring
+display tiles (their borders used to run into one thick seam), a segmented tab control with a sliding
+pill, and hover that fades in and out instead of jumping. The layout is unchanged. GDI stays as the
+fallback when Direct2D cannot start. Also fixed: `Mix()` blended the blue channel from the wrong
+colour, and the Size / Scaling / Refresh labels are drawn by the page like the rest of the text.
+
 ## alpha 0.2.3 - accept the pair Windows makes
 
 `dist\LinkLock-Setup-0.2.3-alpha.exe`. Driver package unchanged (`DriverVer 12/03/2026,0.2.0.0`): app only.

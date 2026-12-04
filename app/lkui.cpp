@@ -5,8 +5,10 @@
 // display and turn its mirror on or off. "Virtual displays" is for LinkLock monitors that are not
 // mirrors of anything: pick a size, pick a scaling, add one or more.
 //
-// Everything is drawn by hand (GDI, no dialog resources) so every size is derived from the window's
-// own DPI: on a 4K panel at 150 % the tiles and their labels are rendered at the panel's resolution
+// Everything is drawn by hand (no dialog resources) so every size is derived from the window's
+// own DPI. Since 0.2.4 the drawing goes through Direct2D and DirectWrite (the "gfx" helpers below):
+// anti-aliased rounded shapes, soft shadows and smooth text, with GDI kept only as the fallback when
+// Direct2D cannot start. on a 4K panel at 150 % the tiles and their labels are rendered at the panel's resolution
 // rather than being resampled by the DWM. Child controls (buttons, edits, combos) are ordinary
 // themed controls with a DPI-sized font, which is what keeps them looking native.
 
@@ -21,8 +23,12 @@
 #include <wchar.h>
 #include "lkui.h"
 #include "version.h"             // LK_VERSION_LABEL_W: the window says which release it is
+#include <d2d1.h>                // 0.2.4: shapes and text are drawn by Direct2D / DirectWrite
+#include <dwrite.h>
 
 #pragma comment(lib, "comctl32.lib")
+#pragma comment(lib, "d2d1.lib")
+#pragma comment(lib, "dwrite.lib")
 
 static const wchar_t* kUiClass = L"LinkLockUiWnd";
 
@@ -56,8 +62,15 @@ static RECT  gOptions = {};         // the option strip under the canvas
 static RECT  gTabRect[2] = {};      // the two page tabs
 static RECT  gVirtRowRect[24] = {}; // the LinkLock rows on the Virtual displays page
 static int   gVirtRowN = 0;
+static RECT  gLblRect[3] = {};      // where the Size / Scaling / Refresh labels are drawn
 static wchar_t gStatus[256] = L"";  // what the last action did, shown in the window itself
 static int   gHoverTile = -1;       // tile under the pointer: it gets a ring and a hand cursor, no more
+static float gTileAnim[24] = {};    // 0..1 per tile/row: how far its hover look has faded in (0.2.4)
+static float gTabPos = 0.0f;        // where the tab pill stands, 0 = first tab .. 1 = second
+static bool  gAnimOn = false;       // the animation timer is running
+static ULONGLONG gAnimLast = 0;
+static const UINT_PTR kAnimTimer = 0x4C41;
+static void StartAnim(void);
 static bool  gHoverTracked = false; // TrackMouseEvent is only asked once per visit to the window
 
 // The log file is where detail lives, but the person clicking should not have to open it to know
@@ -88,8 +101,11 @@ static int S(HWND h, int logical)
     return MulDiv(logical, (int)dpi, 96);
 }
 
+static void GfxFlushFonts(void);
+
 static void MakeFonts(HWND h)
 {
+    GfxFlushFonts();      // the cached text formats are keyed on these handles, which are about to go
     if (gFont != nullptr) { DeleteObject(gFont); gFont = nullptr; }
     if (gFontSmall != nullptr) { DeleteObject(gFontSmall); gFontSmall = nullptr; }
     if (gFontBig != nullptr) { DeleteObject(gFontBig); gFontBig = nullptr; }
@@ -167,10 +183,187 @@ static void RecomputeSelMirror(void)
     }
 }
 
+// -------------------------------------------------------------- gfx: Direct2D / DirectWrite
+//
+// One DC render target is bound to whatever the window paints into (the back buffer of WM_PAINT, the
+// DC of an owner-drawn button) for the length of one frame. While a frame is open the helpers below
+// draw with Direct2D; outside one they fall back to the GDI code they always had, so a machine where
+// Direct2D does not start still gets the whole window. Coordinates stay device pixels: the target
+// runs at 96 dpi and every size is still derived from the window's DPI by S().
+
+template <class T> static void SafeRelease(T*& p)
+{
+    if (p != nullptr) { p->Release(); p = nullptr; }
+}
+
+static ID2D1Factory*         gD2D = nullptr;
+static IDWriteFactory*       gDW = nullptr;
+static ID2D1DCRenderTarget*  gRT = nullptr;
+static ID2D1SolidColorBrush* gBr = nullptr;
+static ID2D1StrokeStyle*     gDash = nullptr;
+static ID2D1StrokeStyle*     gRoundCap = nullptr;
+static bool                  gFrame = false;     // a frame is open: the helpers draw with Direct2D
+static bool                  gGfxFailed = false;
+
+struct FmtCache { HFONT font; IDWriteTextFormat* fmt; IDWriteInlineObject* ellipsis; };
+static FmtCache gFmt[12];
+static int gFmtN = 0;
+
+static void GfxFlushFonts(void)
+{
+    for (int i = 0; i < gFmtN; i++) { SafeRelease(gFmt[i].ellipsis); SafeRelease(gFmt[i].fmt); }
+    gFmtN = 0;
+}
+
+static bool GfxInit(void)
+{
+    if (gGfxFailed) { return false; }
+    if (gD2D == nullptr && FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, &gD2D)))
+    {
+        gGfxFailed = true;
+        Log(L"window: Direct2D did not start - drawing with GDI");
+        return false;
+    }
+    if (gDW == nullptr && FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
+                                                     reinterpret_cast<IUnknown**>(&gDW))))
+    {
+        gGfxFailed = true;
+        Log(L"window: DirectWrite did not start - drawing with GDI");
+        return false;
+    }
+    if (gDash == nullptr)
+    {
+        float dashes[] = { 4.0f, 3.0f };
+        D2D1_STROKE_STYLE_PROPERTIES sp = D2D1::StrokeStyleProperties(
+            D2D1_CAP_STYLE_FLAT, D2D1_CAP_STYLE_FLAT, D2D1_CAP_STYLE_FLAT, D2D1_LINE_JOIN_ROUND, 10.0f,
+            D2D1_DASH_STYLE_CUSTOM, 0.0f);
+        gD2D->CreateStrokeStyle(sp, dashes, 2, &gDash);
+        D2D1_STROKE_STYLE_PROPERTIES rp = D2D1::StrokeStyleProperties(
+            D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_LINE_JOIN_ROUND);
+        gD2D->CreateStrokeStyle(rp, nullptr, 0, &gRoundCap);
+    }
+    if (gRT == nullptr)
+    {
+        // 96 dpi on purpose: one unit is one pixel, so the layout code keeps working in pixels.
+        D2D1_RENDER_TARGET_PROPERTIES pr = D2D1::RenderTargetProperties(
+            D2D1_RENDER_TARGET_TYPE_DEFAULT,
+            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE), 96.0f, 96.0f);
+        if (FAILED(gD2D->CreateDCRenderTarget(&pr, &gRT)))
+        {
+            gGfxFailed = true;
+            Log(L"window: no Direct2D render target - drawing with GDI");
+            return false;
+        }
+        gRT->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        gRT->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
+        SafeRelease(gBr);
+        gRT->CreateSolidColorBrush(D2D1::ColorF(0.0f, 0.0f, 0.0f, 1.0f), &gBr);
+    }
+    return gBr != nullptr;
+}
+
+static D2D1_COLOR_F Col(COLORREF c, float a = 1.0f)
+{
+    return D2D1::ColorF(GetRValue(c) / 255.0f, GetGValue(c) / 255.0f, GetBValue(c) / 255.0f, a);
+}
+
+static ID2D1SolidColorBrush* Br(COLORREF c, float a = 1.0f)
+{
+    gBr->SetColor(Col(c, a));
+    return gBr;
+}
+
+// Opens a frame on `dc` for the rectangle `r` (in that DC's coordinates) and paints it `clear`. The
+// render target never reads what the DC already holds, so the frame owns the whole rectangle.
+static bool BeginFrame(HDC dc, const RECT& r, COLORREF clear)
+{
+    if (!GfxInit()) { return false; }
+    if (FAILED(gRT->BindDC(dc, &r))) { return false; }
+    gRT->BeginDraw();
+    gRT->SetTransform(D2D1::Matrix3x2F::Translation((float)-r.left, (float)-r.top));
+    gRT->Clear(Col(clear));
+    gFrame = true;
+    return true;
+}
+
+static void EndFrame(void)
+{
+    if (!gFrame) { return; }
+    gFrame = false;
+    HRESULT hr = gRT->EndDraw();
+    if (hr == D2DERR_RECREATE_TARGET) { SafeRelease(gBr); SafeRelease(gRT); }
+}
+
+static IDWriteTextFormat* FormatFor(HFONT f, IDWriteInlineObject** ellipsis)
+{
+    for (int i = 0; i < gFmtN; i++)
+    {
+        if (gFmt[i].font == f) { *ellipsis = gFmt[i].ellipsis; return gFmt[i].fmt; }
+    }
+    LOGFONTW lf = {};
+    if (f == nullptr || GetObjectW(f, sizeof(lf), &lf) == 0) { return nullptr; }
+    // A negative height is the em size in pixels; a positive one is the cell, which for Segoe UI is
+    // 1.33 em.
+    float size = (lf.lfHeight < 0) ? (float)-lf.lfHeight : (float)lf.lfHeight / 1.33f;
+    if (size < 1.0f) { size = 12.0f; }
+    IDWriteTextFormat* fmt = nullptr;
+    if (FAILED(gDW->CreateTextFormat(lf.lfFaceName[0] ? lf.lfFaceName : L"Segoe UI", nullptr,
+                                     (DWRITE_FONT_WEIGHT)(lf.lfWeight ? lf.lfWeight : 400),
+                                     DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, L"en-us",
+                                     &fmt)))
+    {
+        return nullptr;
+    }
+    IDWriteInlineObject* sign = nullptr;
+    gDW->CreateEllipsisTrimmingSign(fmt, &sign);
+    if (gFmtN >= (int)ARRAYSIZE(gFmt)) { GfxFlushFonts(); }
+    gFmt[gFmtN].font = f;
+    gFmt[gFmtN].fmt = fmt;
+    gFmt[gFmtN].ellipsis = sign;
+    gFmtN++;
+    *ellipsis = sign;
+    return fmt;
+}
+
+// A rounded rectangle with see-through paint: the shadows and the selection glow.
+static void RoundedA(const RECT& r, int radius, COLORREF c, float alpha)
+{
+    if (!gFrame) { return; }
+    D2D1_ROUNDED_RECT rr = { D2D1::RectF((float)r.left, (float)r.top, (float)r.right, (float)r.bottom),
+                             (float)radius, (float)radius };
+    gRT->FillRoundedRectangle(rr, Br(c, alpha));
+}
+
 // -------------------------------------------------------------- drawing helpers
 
 static void Text(HDC dc, int x, int y, int w, HFONT f, const COLORREF c, UINT fmt, const wchar_t* s)
 {
+    if (gFrame)
+    {
+        IDWriteInlineObject* sign = nullptr;
+        IDWriteTextFormat* tf = FormatFor(f, &sign);
+        if (tf == nullptr || s == nullptr) { return; }
+        tf->SetTextAlignment((fmt & DT_CENTER) ? DWRITE_TEXT_ALIGNMENT_CENTER
+                             : (fmt & DT_RIGHT) ? DWRITE_TEXT_ALIGNMENT_TRAILING
+                                                : DWRITE_TEXT_ALIGNMENT_LEADING);
+        tf->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+        DWRITE_TRIMMING trim = {};
+        if (fmt & DT_WORDBREAK)
+        {
+            tf->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+            trim.granularity = DWRITE_TRIMMING_GRANULARITY_NONE;
+            tf->SetTrimming(&trim, nullptr);
+        }
+        else
+        {
+            tf->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            trim.granularity = DWRITE_TRIMMING_GRANULARITY_CHARACTER;
+            tf->SetTrimming(&trim, sign);
+        }
+        gRT->DrawText(s, (UINT32)wcslen(s), tf,
+                      D2D1::RectF((float)x, (float)y, (float)(x + (w > 0 ? w : 1)), (float)(y + 1000)), Br(c));
+        return;
+    }
     HFONT old = (HFONT)SelectObject(dc, f);
     COLORREF oldc = SetTextColor(dc, c);
     SetBkMode(dc, TRANSPARENT);
@@ -180,8 +373,24 @@ static void Text(HDC dc, int x, int y, int w, HFONT f, const COLORREF c, UINT fm
     SetTextColor(dc, oldc);
 }
 
+// `radius` is the corner radius in pixels. (The GDI fallback hands it to RoundRect as the corner
+// ellipse's width, which draws a little tighter; close enough for a fallback.)
 static void Rounded(HDC dc, const RECT& r, int radius, COLORREF fill, COLORREF border, int borderW)
 {
+    if (gFrame)
+    {
+        D2D1_RECT_F f = D2D1::RectF((float)r.left, (float)r.top, (float)r.right, (float)r.bottom);
+        D2D1_ROUNDED_RECT rr = { f, (float)radius, (float)radius };
+        gRT->FillRoundedRectangle(rr, Br(fill));
+        if (borderW > 0 && border != fill)
+        {
+            float h = borderW / 2.0f;
+            D2D1_ROUNDED_RECT sr = { D2D1::RectF(f.left + h, f.top + h, f.right - h, f.bottom - h),
+                                     radius - h > 0 ? radius - h : 0.0f, radius - h > 0 ? radius - h : 0.0f };
+            gRT->DrawRoundedRectangle(sr, Br(border), (float)borderW);
+        }
+        return;
+    }
     HBRUSH br = CreateSolidBrush(fill);
     HPEN pen = CreatePen(PS_SOLID, borderW, border);
     HBRUSH oldb = (HBRUSH)SelectObject(dc, br);
@@ -200,11 +409,16 @@ static COLORREF Mix(COLORREF a, COLORREF b, int percentB)
 {
     return RGB(GetRValue(a) + (GetRValue(b) - GetRValue(a)) * percentB / 100,
                GetGValue(a) + (GetGValue(b) - GetGValue(a)) * percentB / 100,
-               GetBValue(a) + (GetBValue(b) - GetGValue(a)) * percentB / 100);
+               GetBValue(a) + (GetBValue(b) - GetBValue(a)) * percentB / 100);
 }
 
 static void Hair(HDC dc, COLORREF c, int x1, int y1, int x2, int y2)
 {
+    if (gFrame)
+    {
+        gRT->DrawLine(D2D1::Point2F(x1 + 0.5f, y1 + 0.5f), D2D1::Point2F(x2 + 0.5f, y2 + 0.5f), Br(c), 1.0f);
+        return;
+    }
     HPEN pen = CreatePen(PS_SOLID, 1, c);
     HPEN old = (HPEN)SelectObject(dc, pen);
     MoveToEx(dc, x1, y1, nullptr);
@@ -251,7 +465,9 @@ static int Chip(HDC dc, int x, int y, const wchar_t* text,
     int px = S(gUi, 7), py = ChipPad();
     RECT r = { x, y, x + ts.cx + 2 * px, y + ts.cy + 2 * py };
     Rounded(dc, r, (r.bottom - r.top) / 2, fill, border, S(gUi, 1));
-    Text(dc, x + px, y + py, ts.cx + 2, gFontSmall, ink, DT_LEFT | DT_SINGLELINE, text);
+    // The width is measured with GDI and the text drawn with DirectWrite, which can come out a pixel or
+    // two wider: the text may use the right padding rather than be cut to "none add...".
+    Text(dc, x + px, y + py, ts.cx + px, gFontSmall, ink, DT_LEFT | DT_SINGLELINE, text);
     return r.right - r.left;
 }
 
@@ -528,6 +744,13 @@ static void DrawCanvas(HDC dc, const RECT& area)
     // The extent of the desktop as a hairline box behind the tiles, with its size: it shows where
     // Windows would put a display that is added, and it makes the picture a drawing of a desktop
     // rather than a set of boxes floating in a window.
+    if (gFrame)
+    {
+        D2D1_ROUNDED_RECT box = { D2D1::RectF(ox + 0.5f, oy + 0.5f, ox + boxW - 0.5f, oy + boxH - 0.5f),
+                                  (float)S(gUi, 6), (float)S(gUi, 6) };
+        gRT->DrawRoundedRectangle(box, Br(gPal.panelEdge, 0.85f), 1.0f, gDash);
+    }
+    else
     {
         HPEN dash = CreatePen(PS_DASH, 1, gPal.panelEdge);
         HPEN oldPen = (HPEN)SelectObject(dc, dash);
@@ -576,6 +799,13 @@ static void DrawCanvas(HDC dc, const RECT& area)
         // clickable size would sit on top of its neighbour and claim space the desktop does not have.
         // Small tiles are reached by HitTile instead, which forgives a near miss.
         int slot = gTileN;         // which entry this tile is: the hover test refers to the same slot
+        // Neighbouring displays share an edge on the desktop, and drawn edge to edge their borders ran
+        // into one thick seam. Each tile gives up a few pixels on every side, so there is a clear gap
+        // between neighbours; HitTile forgives a click that lands in it.
+        {
+            int g = S(gUi, 3);
+            if (r.right - r.left > 4 * g && r.bottom - r.top > 4 * g) { InflateRect(&r, -g, -g); }
+        }
         gTileRect[gTileN] = r;
         gTileHit[gTileN] = (int)i;
         gTileN++;
@@ -596,19 +826,40 @@ static void DrawCanvas(HDC dc, const RECT& area)
         // Depth without a gradient: one darker copy of the tile, offset down and right, under the
         // tile itself. It reads as a card lying on the desktop instead of a rectangle painted onto
         // it, and both colours come from the palette.
-        COLORREF fill = p.linklock ? Mix(gPal.tileVirt, gPal.bg, 12) : Mix(gPal.tile, gPal.bg, 8);
-        COLORREF shade = Mix(gPal.bg, RGB(0, 0, 0), gPal.dark ? 55 : 12);
-        RECT sh = { r.left + S(gUi, 2), r.top + S(gUi, 3), r.right + S(gUi, 2), r.bottom + S(gUi, 3) };
-        Rounded(dc, sh, S(gUi, 8), shade, shade, 0);
-
-        fill = p.linklock ? gPal.tileVirt : gPal.tile;
-        COLORREF edge = sel ? Accent() : (hover ? gPal.edge : gPal.panelEdge);
-        Rounded(dc, r, S(gUi, 8), fill, edge, sel ? S(gUi, 3) : (hover ? S(gUi, 2) : S(gUi, 1)));
+        const int rad = S(gUi, 8);
+        const float hov = (slot < 24) ? gTileAnim[slot] : (hover ? 1.0f : 0.0f);
+        COLORREF fill = p.linklock ? gPal.tileVirt : gPal.tile;
+        if (gFrame)
+        {
+            // A soft shadow under the card (two see-through layers) and, for the selected display, a
+            // faint accent glow around it - instead of the solid offset slab 0.2.3 drew.
+            RECT s1 = r, s2 = r;
+            OffsetRect(&s1, 0, S(gUi, 2));
+            InflateRect(&s2, S(gUi, 1), S(gUi, 1));
+            OffsetRect(&s2, 0, S(gUi, 3));
+            RoundedA(s2, rad + S(gUi, 1), RGB(0, 0, 0), gPal.dark ? 0.22f : 0.06f);
+            RoundedA(s1, rad, RGB(0, 0, 0), gPal.dark ? 0.30f : 0.08f);
+            if (sel)
+            {
+                RECT gl = r;
+                InflateRect(&gl, S(gUi, 3), S(gUi, 3));
+                RoundedA(gl, rad + S(gUi, 3), Accent(), 0.22f);
+            }
+        }
+        else
+        {
+            COLORREF shade = Mix(gPal.bg, RGB(0, 0, 0), gPal.dark ? 55 : 12);
+            RECT sh = { r.left + S(gUi, 2), r.top + S(gUi, 3), r.right + S(gUi, 2), r.bottom + S(gUi, 3) };
+            Rounded(dc, sh, rad, shade, shade, 0);
+        }
+        if (hov > 0.0f) { fill = Mix(fill, gPal.ink, (int)(hov * (gPal.dark ? 6 : 4))); }
+        COLORREF edge = sel ? Accent() : Mix(gPal.panelEdge, gPal.edge, (int)(hov * 100));
+        Rounded(dc, r, rad, fill, edge, sel ? S(gUi, 2) : S(gUi, 1));
 
         // What goes inside a tile is decided by measuring, not by fixed offsets. The tile's height
         // comes from the desktop's own scale factor - unrelated to the UI scale the fonts and the
         // margins use - so rows placed at fixed distances from the top walk into the chip as soon as
-        // the desktop is wide and a panel is small. Measured 2026-12-02 on Karin's desktop
+        // the desktop is wide and a panel is small. Measured 2026-12-02 on the development desktop
         // (9600x4320, six displays): the 1920x1080 PVM-A250 tile lost the lower half of its cable
         // line under the LinkLock chip, and the tile text ran to the border on the narrow tiles.
         COLORREF ink = gPal.ink;
@@ -734,7 +985,7 @@ static void DrawLinkPage(HDC dc)
     DrawCanvas(dc, gCanvas);
 
     // Details column.
-    Rounded(dc, gDetails, S(gUi, 8), gPal.panel, gPal.panelEdge, S(gUi, 1));
+    Rounded(dc, gDetails, S(gUi, 12), gPal.panel, Mix(gPal.panelEdge, gPal.panel, 30), S(gUi, 1));
     const Panel* p = Selected();
     int x = gDetails.left + S(gUi, 12);
     int w = (gDetails.right - gDetails.left) - 2 * S(gUi, 12);
@@ -848,6 +1099,15 @@ static void DrawVirtPage(HDC dc)
     COLORREF ink = gPal.ink;
     wchar_t line[512];   // 220 cut the "on" card mid-sentence ("Right now one is")
 
+    const wchar_t* labels[3] = { L"Size", L"Scaling", L"Refresh" };
+    for (int i = 0; i < 3; i++)
+    {
+        if (gLblRect[i].right > gLblRect[i].left)
+        {
+            Text(dc, gLblRect[i].left, gLblRect[i].top, gLblRect[i].right - gLblRect[i].left, gFont, ink,
+                 DT_LEFT | DT_SINGLELINE, labels[i]);
+        }
+    }
     Text(dc, x, y, w, gFontBig, ink, DT_LEFT, L"Virtual displays on the desktop");
     y += S(gUi, 28);
 
@@ -860,8 +1120,9 @@ static void DrawVirtPage(HDC dc)
         bool sel = (gPanels[i].id == gSelId);
         int rowH = S(gUi, 30);
         RECT row = { x, y, x + w, y + rowH };
-        Rounded(dc, row, S(gUi, 6), sel ? Mix(Accent(), gPal.panel, 82) : gPal.panel,
-                sel ? Accent() : gPal.panelEdge, sel ? S(gUi, 2) : S(gUi, 1));
+        const float hov = (gVirtRowN < 24) ? gTileAnim[gVirtRowN] : 0.0f;
+        Rounded(dc, row, S(gUi, 8), sel ? Mix(Accent(), gPal.panel, 82) : Mix(gPal.panel, gPal.ink, (int)(hov * 5)),
+                sel ? Accent() : Mix(gPal.panelEdge, gPal.edge, (int)(hov * 100)), sel ? S(gUi, 2) : S(gUi, 1));
         Text(dc, x + S(gUi, 10), y + S(gUi, 7), w / 2, sel ? gFontBig : gFont, ink,
              DT_LEFT | DT_SINGLELINE, gPanels[i].name[0] ? gPanels[i].name : L"virtual display");
         StringCchPrintfW(line, ARRAYSIZE(line), L"t=%u   %ux%u @ %u Hz   at %li,%li",
@@ -934,6 +1195,7 @@ static HICON gMark = nullptr;                  // the mark at header size
 static HICON gIconSm = nullptr, gIconBig = nullptr;
 static int   gMarkPx = 0;
 static int   gBrandLeft = 0;                   // where the header brand begins (0 = not drawn)
+static int   gMarkX = 0, gMarkY = 0;           // where the mark goes; drawn with GDI after the frame
 
 static void MarkPath(wchar_t* out, size_t cch)
 {
@@ -1047,13 +1309,48 @@ static void DrawBrand(HDC dc, const RECT& cl)
     {
         gBrandLeft = mx;
     }
-    SetBkMode(dc, TRANSPARENT);
-    DrawIconEx(dc, mx, my, gMark, m, m, 0, nullptr, DI_NORMAL);
+    gMarkX = mx;
+    gMarkY = my;
+    if (!gFrame)
+    {
+        SetBkMode(dc, TRANSPARENT);
+        DrawIconEx(dc, mx, my, gMark, m, m, 0, nullptr, DI_NORMAL);
+    }
 }
 
 static void DrawTabs(HDC dc)
 {
     const wchar_t* names[2] = { L"Displays", L"Virtual displays" };
+    if (gFrame)
+    {
+        // One segmented control: a quiet track behind both tabs and an accent pill that slides to the
+        // page that is showing (gTabPos is animated by the window's timer).
+        RECT track;
+        UnionRect(&track, &gTabRect[0], &gTabRect[1]);
+        InflateRect(&track, S(gUi, 4), S(gUi, 4));
+        int rad = S(gUi, 10);
+        Rounded(dc, track, rad, gPal.tabOff, Mix(gPal.tabOffEdge, gPal.tabOff, 40), S(gUi, 1));
+        float t = gTabPos;
+        RECT pill;
+        pill.left = (LONG)(gTabRect[0].left + (gTabRect[1].left - gTabRect[0].left) * t);
+        pill.right = (LONG)(gTabRect[0].right + (gTabRect[1].right - gTabRect[0].right) * t);
+        pill.top = gTabRect[0].top;
+        pill.bottom = gTabRect[0].bottom;
+        RECT glow = pill;
+        OffsetRect(&glow, 0, S(gUi, 1));
+        RoundedA(glow, rad - S(gUi, 3), RGB(0, 0, 0), gPal.dark ? 0.30f : 0.10f);
+        Rounded(dc, pill, rad - S(gUi, 3), Mix(Accent(), gPal.panel, gPal.dark ? 55 : 70),
+                Mix(Accent(), gPal.panel, 30), S(gUi, 1));
+        for (int k = 0; k < 2; k++)
+        {
+            bool on = (k == gTab);
+            COLORREF ink = on ? gPal.ink : gPal.muted;
+            int th = TextHeight(dc, gFont);
+            Text(dc, gTabRect[k].left, gTabRect[k].top + (gTabRect[k].bottom - gTabRect[k].top - th) / 2,
+                 gTabRect[k].right - gTabRect[k].left, gFont, ink, DT_CENTER | DT_SINGLELINE, names[k]);
+        }
+        return;
+    }
     for (int t = 0; t < 2; t++)
     {
         bool on = (t == gTab);
@@ -1084,6 +1381,7 @@ static void DrawTabs(HDC dc)
 
 struct FlatCtrl
 {
+    float   hotA;   // 0..1: how far the hover look has faded in (0.2.4)
     HWND    hwnd;
     WNDPROC prev;   // the BUTTON class procedure this one sits in front of
     int     hot;    // pointer over it
@@ -1120,6 +1418,7 @@ static COLORREF SurfaceBehind(int id)
 
 static void PaintBehind(HDC dc, const RECT& r, int id)
 {
+    if (gFrame) { return; }    // BeginFrame already cleared the rectangle to this colour
     HBRUSH b = CreateSolidBrush(SurfaceBehind(id));
     FillRect(dc, &r, b);
     DeleteObject(b);
@@ -1140,6 +1439,7 @@ static LRESULT CALLBACK FlatCtrlProc(HWND c, UINT m, WPARAM wp, LPARAM lp)
         if (f != nullptr && !f->hot)
         {
             f->hot = 1;
+            StartAnim();
             TRACKMOUSEEVENT tme = {};
             tme.cbSize = sizeof(tme);
             tme.dwFlags = TME_LEAVE;
@@ -1150,7 +1450,7 @@ static LRESULT CALLBACK FlatCtrlProc(HWND c, UINT m, WPARAM wp, LPARAM lp)
         break;
 
     case WM_MOUSELEAVE:
-        if (f != nullptr) { f->hot = 0; f->down = 0; InvalidateRect(c, nullptr, FALSE); }
+        if (f != nullptr) { f->hot = 0; f->down = 0; StartAnim(); InvalidateRect(c, nullptr, FALSE); }
         break;
 
     case WM_LBUTTONDOWN:
@@ -1230,6 +1530,7 @@ static void MakeFlatButton(HWND c)
     gFlat[gFlatN].hwnd = c;
     gFlat[gFlatN].prev = (WNDPROC)SetWindowLongPtrW(c, GWLP_WNDPROC, (LONG_PTR)FlatCtrlProc);
     gFlat[gFlatN].hot = 0;
+    gFlat[gFlatN].hotA = 0.0f;
     gFlat[gFlatN].down = 0;
     gFlatN++;
 }
@@ -1252,6 +1553,7 @@ static void DrawFlatButton(const DRAWITEMSTRUCT* dis)
     const bool disabled = (dis->itemState & ODS_DISABLED) != 0;
     const bool pressed = FlatPressed(dis, f);
     const bool hot = !disabled && !pressed && (f != nullptr && f->hot != 0);
+    const float hotA = (disabled || pressed || f == nullptr) ? 0.0f : f->hotA;
     // The action of the page (turn LinkLock on, add a virtual display) wears the accent. Its opposite
     // stays a step above the card it sits on, so the two are not one shape in two colours.
     const bool primary = (dis->CtlID == IDC_BTN_LINK || dis->CtlID == IDC_ADD_VIRT);
@@ -1260,12 +1562,13 @@ static void DrawFlatButton(const DRAWITEMSTRUCT* dis)
     PaintBehind(dc, dis->rcItem, dis->CtlID);
     COLORREF fill = primary ? Accent() : gPal.tile;
     COLORREF ink = primary ? InkOn(fill) : gPal.ink;
-    if (hot) { fill = Mix(fill, gPal.ink, primary ? 16 : 10); }
+    (void)hot;
+    if (hotA > 0.0f) { fill = Mix(fill, gPal.ink, (int)(hotA * (primary ? 14 : 9))); }
     if (pressed) { fill = Mix(fill, gPal.bg, primary ? 24 : 40); }
-    COLORREF edge = primary ? Mix(fill, gPal.ink, 20) : gPal.panelEdge;
+    COLORREF edge = primary ? Mix(fill, gPal.ink, 12) : Mix(gPal.panelEdge, gPal.edge, (int)(hotA * 60));
     if (disabled) { fill = Mix(fill, gPal.bg, 34); edge = gPal.panelEdge; ink = Mix(ink, fill, 50); }
     if (!disabled && (dis->itemState & ODS_FOCUS) != 0) { edge = Accent(); }
-    Rounded(dc, dis->rcItem, S(gUi, 5), fill, edge, S(gUi, 1));
+    Rounded(dc, dis->rcItem, S(gUi, 7), fill, edge, S(gUi, 1));
 
     HFONT font = (HFONT)SendMessageW(dis->hwndItem, WM_GETFONT, 0, 0);
     if (font == nullptr) { font = gFont; }
@@ -1310,9 +1613,18 @@ static void DrawFlatCheck(const DRAWITEMSTRUCT* dis)
         tickInk = Mix(tickInk, fill, 30); ink = Mix(ink, gPal.bg, 45);
     }
     if (!disabled && (dis->itemState & ODS_FOCUS) != 0) { edge = Accent(); }
-    Rounded(dc, bx, S(gUi, 4), fill, edge, S(gUi, 1));
+    Rounded(dc, bx, S(gUi, 5), fill, edge, S(gUi, 1));
 
-    if (on)
+    if (on && gFrame)
+    {
+        D2D1_POINT_2F a = D2D1::Point2F(bx.left + box * 0.24f, bx.top + box * 0.53f);
+        D2D1_POINT_2F b = D2D1::Point2F(bx.left + box * 0.43f, bx.top + box * 0.71f);
+        D2D1_POINT_2F c2 = D2D1::Point2F(bx.left + box * 0.77f, bx.top + box * 0.31f);
+        float wpx = (float)S(gUi, 2);
+        gRT->DrawLine(a, b, Br(tickInk), wpx, gRoundCap);
+        gRT->DrawLine(b, c2, Br(tickInk), wpx, gRoundCap);
+    }
+    else if (on)
     {
         // A check rather than a filled square: three points of the box, joined with round ends so the
         // corner of the tick does not spike at a small box or a small scale factor.
@@ -1542,7 +1854,10 @@ static void Layout(HWND h)
         const int rowH = S(h, 28);
         for (int i = 0; i < 3; i++)
         {
-            Place(h, pairs[i][0], x, y + S(h, 3), lw, S(h, 20), true);
+            // The label is drawn by the page (DrawVirtPage) so it gets the same text rendering as the
+            // rest of the window; the STATIC stays as an accessible name, hidden, at the same place.
+            gLblRect[i] = { x, y + S(h, 3), x + lw, y + S(h, 3) + S(h, 20) };
+            Place(h, pairs[i][0], x, y + S(h, 3), lw, S(h, 20), false);
             int fh2 = fh + rowH * items[i];
             Place(h, pairs[i][1], x + lw, y, widths[i], fh2, true);
             // CBS_OWNERDRAWFIXED keeps ONE row height for the whole list, and that height is both what
@@ -1765,6 +2080,65 @@ static void DrawComboRow(const DRAWITEMSTRUCT* dis)
     }
 }
 
+// -------------------------------------------------------------- animation
+//
+// Hover and the tab pill ease towards where they should be over about 150 ms instead of jumping. One
+// timer drives all of it and stops as soon as nothing is moving, so an idle window costs nothing.
+
+static void StartAnim(void)
+{
+    if (gAnimOn || gUi == nullptr) { return; }
+    gAnimOn = (SetTimer(gUi, kAnimTimer, 15, nullptr) != 0);
+    gAnimLast = GetTickCount64();
+}
+
+static bool Approach(float* v, float target, float step)
+{
+    if (*v == target) { return false; }
+    if (*v < target) { *v = (*v + step > target) ? target : *v + step; }
+    else { *v = (*v - step < target) ? target : *v - step; }
+    return true;
+}
+
+static void StepAnim(HWND h)
+{
+    ULONGLONG now = GetTickCount64();
+    float dt = (float)(now - gAnimLast);
+    gAnimLast = now;
+    if (dt <= 0.0f) { dt = 15.0f; }
+    if (dt > 60.0f) { dt = 60.0f; }
+    float step = dt / 150.0f;
+    bool canvas = false, header = false, any = false;
+    for (int i = 0; i < 24; i++)
+    {
+        if (Approach(&gTileAnim[i], (i == gHoverTile) ? 1.0f : 0.0f, step)) { canvas = true; }
+    }
+    // The pill eases out: fast at first, settling into place.
+    float target = (float)gTab;
+    if (gTabPos != target)
+    {
+        float d = target - gTabPos;
+        float move = d * (step * 3.0f > 1.0f ? 1.0f : step * 3.0f);
+        if (fabsf(d) < 0.01f || fabsf(move) >= fabsf(d)) { gTabPos = target; }
+        else { gTabPos += move; }
+        header = true;
+    }
+    for (int i = 0; i < gFlatN; i++)
+    {
+        if (Approach(&gFlat[i].hotA, gFlat[i].hot ? 1.0f : 0.0f, step))
+        {
+            InvalidateRect(gFlat[i].hwnd, nullptr, FALSE);
+            any = true;
+        }
+    }
+    if (canvas || header) { InvalidateRect(h, nullptr, FALSE); }
+    if (!canvas && !header && !any)
+    {
+        KillTimer(h, kAnimTimer);
+        gAnimOn = false;
+    }
+}
+
 static LRESULT CALLBACK UiProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 {
     switch (msg)
@@ -1804,15 +2178,22 @@ static LRESULT CALLBACK UiProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         if (dis->CtlType == ODT_COMBOBOX) { DrawComboRow(dis); return TRUE; }
         if (dis->CtlType == ODT_BUTTON)
         {
+            bool framed = BeginFrame(dis->hDC, dis->rcItem, SurfaceBehind((int)dis->CtlID));
             if (dis->CtlID == IDC_CHK_AUTOSTART) { DrawFlatCheck(dis); }
             else { DrawFlatButton(dis); }
+            if (framed) { EndFrame(); }
             return TRUE;
         }
         break;
     }
 
+    case WM_TIMER:
+        if (wp == kAnimTimer) { StepAnim(h); return 0; }
+        break;
+
     case WM_CREATE:
         gUi = h;
+        gTabPos = (float)gTab;
         MakeFonts(h);
         MakeMark(h);        // title bar, taskbar and the header row all take the logo from here
         CreateControls(h);
@@ -1853,9 +2234,13 @@ static LRESULT CALLBACK UiProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         HBITMAP bmp = CreateCompatibleBitmap(dc, cl.right, cl.bottom);
         HBITMAP oldb = (HBITMAP)SelectObject(mem, bmp);
 
-        HBRUSH bg = CreateSolidBrush(gPal.bg);
-        FillRect(mem, &cl, bg);
-        DeleteObject(bg);
+        bool framed = BeginFrame(mem, cl, gPal.bg);
+        if (!framed)
+        {
+            HBRUSH bg = CreateSolidBrush(gPal.bg);
+            FillRect(mem, &cl, bg);
+            DeleteObject(bg);
+        }
 
         // The panel list comes from the last Reload: opening the window, finishing an action and
         // WM_DISPLAYCHANGE each do one. Re-reading it here would start `lkctl display panels` on
@@ -1884,6 +2269,15 @@ static LRESULT CALLBACK UiProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
                  L"Use LinkLock in the notification area to change settings.");
         }
 
+        if (framed)
+        {
+            EndFrame();
+            // The mark is an icon, which GDI draws best; it goes on top once the frame is closed.
+            if (gMark != nullptr && gMarkPx > 0)
+            {
+                DrawIconEx(mem, gMarkX, gMarkY, gMark, gMarkPx, gMarkPx, 0, nullptr, DI_NORMAL);
+            }
+        }
         BitBlt(dc, 0, 0, cl.right, cl.bottom, mem, 0, 0, SRCCOPY);
         SelectObject(mem, oldb);
         DeleteObject(bmp);
@@ -1910,7 +2304,8 @@ static LRESULT CALLBACK UiProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         if (hit != gHoverTile)
         {
             gHoverTile = hit;
-            InvalidateRect(h, nullptr, TRUE);
+            StartAnim();
+            InvalidateRect(h, nullptr, FALSE);
         }
         if (!gHoverTracked)
         {
@@ -1926,7 +2321,8 @@ static LRESULT CALLBACK UiProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         if (gHoverTile >= 0)
         {
             gHoverTile = -1;
-            InvalidateRect(h, nullptr, TRUE);
+            StartAnim();
+            InvalidateRect(h, nullptr, FALSE);
         }
         return 0;
 
@@ -1938,6 +2334,7 @@ static LRESULT CALLBACK UiProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             if (PtInRect(&gTabRect[t], pt))
             {
                 gTab = t;
+                StartAnim();
                 Reload();
                 Layout(h);
                 InvalidateRect(h, nullptr, TRUE);
