@@ -1107,14 +1107,13 @@ static bool SendSet(const WantEntry* want, int n, UINT32 skipMask, const wchar_t
 // Standalone virtual displays. 0.2.4 put each one back to the right of the panels on every pass
 // whenever it stood anywhere else, so a display the user dragged somewhere else in Settings > Display
 // jumped back within five seconds. Now the app places a display once, when it arrives, and after that
-// the position is the user's: it is only remembered, so a display Windows switched off can be put back
-// where it was.
+// the position is the user's and is only remembered.
 //
-// Windows can also switch one of these displays off by itself ("Disconnect this display"): measured
-// with Parsec, whose reconnect left the LinkLock display on the adapter but out of the desktop
-// (driver log: commit active=0). Nothing brought it back. The display was asked for, so it is switched
-// on again at its last place - up to three times in a row, so a display somebody keeps switching off on
-// purpose is not fought over; it counts as wanted again once it has stayed on.
+// A display that is on the adapter but not on the desktop was switched off by somebody else (Settings,
+// or another program applying a display layout it saved earlier - seen with a Parsec session that
+// started before the display was added). 0.2.5 switched it back on, up to three times; that fought the
+// user and the other program, and it did not even work, so 0.2.6 leaves it off and only logs, once,
+// when it went off and when it came back.
 static void TendVirtual(const VirtReq* virt, int virtN)
 {
     static int appliedScale[kVirtMax] = {};
@@ -1123,7 +1122,7 @@ static void TendVirtual(const VirtReq* virt, int virtN)
     static bool placed[kVirtMax] = {};
     static bool havePos[kVirtMax] = {};
     static long lastX[kVirtMax] = {}, lastY[kVirtMax] = {};
-    static int revived[kVirtMax] = {};
+    static bool wasOff[kVirtMax] = {};
     if (virtN <= 0) { return; }
 
     Panel panels[24];
@@ -1147,22 +1146,22 @@ static void TendVirtual(const VirtReq* virt, int virtN)
         if (s == nullptr || !s->arrived) { cx += (long)virt[j].w; continue; }
         if (row == nullptr)
         {
-            // On the adapter but not on the desktop: Windows switched it off.
-            if (s->targetId != 0 && revived[j] < 3)
+            // On the adapter but not on the desktop: switched off by somebody else. Left as it is.
+            if (!wasOff[j] && placed[j])
             {
-                revived[j]++;
-                long ax = havePos[j] ? lastX[j] : cx, ay = havePos[j] ? lastY[j] : top;
-                wchar_t args[128];
-                StringCchPrintfW(args, ARRAYSIZE(args), L"display on %u --at %ld,%ld", s->targetId, ax, ay);
-                int rc = 1;
-                RunLkctl(args, nullptr, 0, &rc);
-                Log(L"virtual display slot %u t=%u was switched off by Windows - switched on again at (%ld,%ld) "
-                    L"(%d of 3) -> %d", kVirtSlotBase + j, s->targetId, ax, ay, revived[j], rc);
+                Log(L"virtual display slot %u t=%u is no longer on the desktop (switched off outside LinkLock; "
+                    L"left off - Settings > Display can extend to it again)", kVirtSlotBase + j, s->targetId);
             }
+            if (placed[j]) { wasOff[j] = true; }
             cx += (long)virt[j].w;
             continue;
         }
-        revived[j] = 0;
+        if (wasOff[j])
+        {
+            Log(L"virtual display slot %u t=%u is on the desktop again at (%ld,%ld)", kVirtSlotBase + j, row->id,
+                row->x, row->y);
+            wasOff[j] = false;
+        }
 
         if (memoTarget[j] != row->id)
         {

@@ -8,6 +8,19 @@ disagreeing precisely because someone had to edit both). The other number, `Driv
 number HAS moved takes the adapter down once, so an app-only release deliberately ships the driver
 package unchanged and `lkctl version` prints both numbers.
 
+## alpha 0.2.6 - a virtual display somebody else switched off stays off
+
+`dist\LinkLock-Setup-0.2.6-alpha.exe`. Driver package unchanged (`DriverVer 12/03/2026,0.2.0.0`): app only.
+
+- **0.2.5's "switch it on again" is gone.** On the second PC it failed all three times
+  (`display on ... -> 1`) and, where it works, it fights whoever switched the display off. A standalone
+  virtual display that leaves the desktop is now left off; the log records once when it went off and
+  when it came back.
+- **Why it went off (working theory, to be confirmed):** the display was added *during* a Parsec
+  session. Parsec, when the host owner disconnects, puts back the display state it saw when they
+  connected - a state in which this display did not exist yet - so the display drops out of the layout.
+  Test: add the display with no Parsec session open, then connect and disconnect.
+
 ## alpha 0.2.5 - virtual displays stay where you put them
 
 `dist\LinkLock-Setup-0.2.5-alpha.exe`. Driver package unchanged (`DriverVer 12/03/2026,0.2.0.0`): app only.
