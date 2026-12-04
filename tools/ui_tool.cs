@@ -73,7 +73,7 @@ class UiTool
     }
 
     // A probe that crashes is worse than a probe that says nothing: an unhandled exception here opens
-    // a .NET error window on the user's desktop, and she cannot tell that it is a development tool and
+    // a .NET error window on the user's desktop, and the user cannot tell that it is a development tool and
     // not LinkLock itself. Every path therefore ends in one printed line and an exit code.
     static int Main(string[] argv)
     {
