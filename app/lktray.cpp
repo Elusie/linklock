@@ -1104,11 +1104,26 @@ static bool SendSet(const WantEntry* want, int n, UINT32 skipMask, const wchar_t
 
 // Keep the standalone displays from the "Virtual displays" page in their row to the right of every
 // physical panel, in the mode and at the scale that was asked for. Only touched when not already so.
+// Standalone virtual displays. 0.2.4 put each one back to the right of the panels on every pass
+// whenever it stood anywhere else, so a display the user dragged somewhere else in Settings > Display
+// jumped back within five seconds. Now the app places a display once, when it arrives, and after that
+// the position is the user's: it is only remembered, so a display Windows switched off can be put back
+// where it was.
+//
+// Windows can also switch one of these displays off by itself ("Disconnect this display"): measured
+// with Parsec, whose reconnect left the LinkLock display on the adapter but out of the desktop
+// (driver log: commit active=0). Nothing brought it back. The display was asked for, so it is switched
+// on again at its last place - up to three times in a row, so a display somebody keeps switching off on
+// purpose is not fought over; it counts as wanted again once it has stayed on.
 static void TendVirtual(const VirtReq* virt, int virtN)
 {
     static int appliedScale[kVirtMax] = {};
     static UINT appliedW[kVirtMax] = {}, appliedH[kVirtMax] = {};
     static UINT32 memoTarget[kVirtMax] = {};
+    static bool placed[kVirtMax] = {};
+    static bool havePos[kVirtMax] = {};
+    static long lastX[kVirtMax] = {}, lastY[kVirtMax] = {};
+    static int revived[kVirtMax] = {};
     if (virtN <= 0) { return; }
 
     Panel panels[24];
@@ -1129,21 +1144,54 @@ static void TendVirtual(const VirtReq* virt, int virtN)
     {
         const Slot* s = FindSlot(slots, sc, (UINT)(kVirtSlotBase + j));
         const Panel* row = RowOfSlot(panels, pc, kVirtSlotBase + j);
-        if (s == nullptr || !s->arrived || row == nullptr) { cx += (long)virt[j].w; continue; }
+        if (s == nullptr || !s->arrived) { cx += (long)virt[j].w; continue; }
+        if (row == nullptr)
+        {
+            // On the adapter but not on the desktop: Windows switched it off.
+            if (s->targetId != 0 && revived[j] < 3)
+            {
+                revived[j]++;
+                long ax = havePos[j] ? lastX[j] : cx, ay = havePos[j] ? lastY[j] : top;
+                wchar_t args[128];
+                StringCchPrintfW(args, ARRAYSIZE(args), L"display on %u --at %ld,%ld", s->targetId, ax, ay);
+                int rc = 1;
+                RunLkctl(args, nullptr, 0, &rc);
+                Log(L"virtual display slot %u t=%u was switched off by Windows - switched on again at (%ld,%ld) "
+                    L"(%d of 3) -> %d", kVirtSlotBase + j, s->targetId, ax, ay, revived[j], rc);
+            }
+            cx += (long)virt[j].w;
+            continue;
+        }
+        revived[j] = 0;
 
         if (memoTarget[j] != row->id)
         {
             memoTarget[j] = row->id;
             appliedW[j] = appliedH[j] = 0;
             appliedScale[j] = 0;
+            placed[j] = false;
         }
-        if (row->x != cx || row->y != top)
+        if (!placed[j])
         {
-            wchar_t args[128];
-            StringCchPrintfW(args, ARRAYSIZE(args), L"display place %u %ld %ld", row->id, cx, top);
-            int rc = 1;
-            RunLkctl(args, nullptr, 0, &rc);
-            Log(L"virtual display slot %u t=%u -> (%ld,%ld): place -> %d", kVirtSlotBase + j, row->id, cx, top, rc);
+            // Once, on arrival: next to the panels, unless it already stood somewhere this session.
+            long ax = havePos[j] ? lastX[j] : cx, ay = havePos[j] ? lastY[j] : top;
+            if (row->x != ax || row->y != ay)
+            {
+                wchar_t args[128];
+                StringCchPrintfW(args, ARRAYSIZE(args), L"display place %u %ld %ld", row->id, ax, ay);
+                int rc = 1;
+                RunLkctl(args, nullptr, 0, &rc);
+                Log(L"virtual display slot %u t=%u arrived -> (%ld,%ld): place -> %d", kVirtSlotBase + j, row->id,
+                    ax, ay, rc);
+            }
+            placed[j] = true;
+        }
+        else
+        {
+            // Wherever the user (or Windows) put it is where it belongs from now on.
+            lastX[j] = row->x;
+            lastY[j] = row->y;
+            havePos[j] = true;
         }
         if ((row->w != virt[j].w || row->h != virt[j].h) && (appliedW[j] != virt[j].w || appliedH[j] != virt[j].h))
         {
@@ -1165,7 +1213,7 @@ static void TendVirtual(const VirtReq* virt, int virtN)
     }
 }
 
-static void PostTip(void);
+static void PostTip(bool changed);
 
 // Windows, not the app, decides which LinkLock display it pairs with which panel when a display
 // arrives: it replays its own display database, and with two panels of the same size it can pair
@@ -1228,6 +1276,7 @@ static bool AdoptPairs(const Panel* panels, UINT pc, const UINT32* linked, int l
 // One pass of the engine. Runs on the engine thread only.
 static void Reconcile(const wchar_t* why)
 {
+    bool anyChange = false;
     for (int round = 0; round < 3; round++)
     {
         // What is wanted, copied once so the window can change it while this pass runs.
@@ -1534,9 +1583,10 @@ static void Reconcile(const wchar_t* why)
         }
 
         if (enabled) { TendVirtual(virt, virtN); }
+        if (changed) { anyChange = true; }
         if (!again) { break; }
     }
-    PostTip();
+    PostTip(anyChange);
 }
 
 // ------------------------------------------------ the engine thread
@@ -1867,7 +1917,10 @@ static void ReloadTrayIcon(void)
 // pass and handed to the window thread, which owns the icon.
 static wchar_t gTip[128] = L"";
 
-static void PostTip(void)
+// The tooltip, and the open window, hear from the engine only when something changed. 0.2.4 posted
+// after every five-second pass, and each post made the window re-read the displays and re-place every
+// control - the buttons flashed white every five seconds.
+static void PostTip(bool changed)
 {
     Panel panels[24];
     UINT pc = ReadPanels(panels, ARRAYSIZE(panels));
@@ -1902,9 +1955,10 @@ static void PostTip(void)
         }
     }
     EnterCriticalSection(&gState);
+    const bool same = (wcscmp(gTip, tip) == 0);
     StringCchCopyW(gTip, ARRAYSIZE(gTip), tip);
     LeaveCriticalSection(&gState);
-    if (gWnd != nullptr) { PostMessageW(gWnd, kTipMsg, 0, 0); }
+    if (gWnd != nullptr && (changed || !same)) { PostMessageW(gWnd, kTipMsg, 0, 0); }
 }
 
 static void UpdateTip(void)

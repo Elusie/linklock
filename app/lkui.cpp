@@ -1480,6 +1480,11 @@ static LRESULT CALLBACK FlatCtrlProc(HWND c, UINT m, WPARAM wp, LPARAM lp)
         if (wp == VK_SPACE && GetDlgCtrlID(c) == IDC_CHK_AUTOSTART) { ToggleCheck(c); }
         break;
 
+    case WM_ERASEBKGND:
+        // The face is painted whole in WM_DRAWITEM; letting the class erase first is what showed as a
+        // white blink on every repaint of a dark window.
+        return 1;
+
     case WM_ENABLE:
         // The face follows the state, and the button manager does not redraw an owner-drawn control
         // when it is enabled or disabled - the --view window greys every control out.
@@ -1763,12 +1768,21 @@ static void FillCombos(HWND h)
 
 // Layout owns the page geometry: it runs before the first paint, so the paint code may only read
 // these rectangles, never compute them.
+// Only what changed is touched: a MoveWindow to the same place still erases and repaints the control,
+// and a refresh re-lays the page out, so moving everything every time made the buttons blink.
 static void Place(HWND h, int id, int x, int y, int w, int hh, bool show)
 {
     HWND c = GetDlgItem(h, id);
     if (c == nullptr) { return; }
-    MoveWindow(c, x, y, w, hh, TRUE);
-    ShowWindow(c, show ? SW_SHOW : SW_HIDE);
+    RECT now;
+    GetWindowRect(c, &now);
+    MapWindowPoints(nullptr, h, (POINT*)&now, 2);
+    if (now.left != x || now.top != y || now.right - now.left != w || now.bottom - now.top != hh)
+    {
+        MoveWindow(c, x, y, w, hh, TRUE);
+    }
+    const bool vis = (GetWindowLongW(c, GWL_STYLE) & WS_VISIBLE) != 0;
+    if (vis != show) { ShowWindow(c, show ? SW_SHOW : SW_HIDE); }
 }
 
 static void Layout(HWND h)
@@ -2508,7 +2522,7 @@ void UiRefresh(void)
     for (UINT i = 0; i < gPanelCount; i++) { after = after * 31u + gPanels[i].id; }
     if (before != after) { gStatus[0] = L'\0'; }
     Layout(gUi);
-    InvalidateRect(gUi, nullptr, TRUE);
+    InvalidateRect(gUi, nullptr, FALSE);     // the page paints every pixel; no erase, no blink
 }
 
 void UiClose(void)

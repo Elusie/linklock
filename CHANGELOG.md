@@ -8,6 +8,30 @@ disagreeing precisely because someone had to edit both). The other number, `Driv
 number HAS moved takes the adapter down once, so an app-only release deliberately ships the driver
 package unchanged and `lkctl version` prints both numbers.
 
+## alpha 0.2.5 - virtual displays stay where you put them
+
+`dist\LinkLock-Setup-0.2.5-alpha.exe`. Driver package unchanged (`DriverVer 12/03/2026,0.2.0.0`): app only.
+
+Report from a second PC, standalone virtual displays (Virtual displays page):
+
+- **A virtual display moved in Settings > Display jumped back.** `TendVirtual` put every standalone
+  display back to the right of the panels on every five-second pass whenever it stood anywhere else.
+  It now places a display once, when it arrives; after that the position is the user's and is only
+  remembered.
+- **After a Parsec reconnect the virtual display was "disconnected" in Settings.** The driver log shows
+  Windows switching it off (`commit: active=0`) while it stayed on the adapter, and nothing brought it
+  back. A wanted display that Windows switched off is now switched on again at its last position
+  (`lkctl display on <t> --at x,y`), up to three times in a row so a display that is switched off on
+  purpose is not fought over.
+- **The window's buttons blinked white every few seconds.** Every engine pass refreshed the open
+  window, which re-read the displays and moved every control; the owner-drawn buttons let the class
+  erase them to white first. The engine now refreshes the window only when something changed, controls
+  are only moved when their place changes, and the buttons no longer erase.
+
+Not changed: a report that the picture looked slightly off in gamma through Parsec. Nothing in the
+driver touches colour (it hands Windows' frames on untouched, and the generated EDID declares sRGB and
+gamma 2.2); it needs a side-by-side comparison before anything can be said.
+
 ## alpha 0.2.4 - every LinkLock display has its own identity, and a smoother window
 
 `dist\LinkLock-Setup-0.2.4-alpha.exe`. Driver package unchanged (`DriverVer 12/03/2026,0.2.0.0`): app only.
