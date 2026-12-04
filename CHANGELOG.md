@@ -8,6 +8,77 @@ disagreeing precisely because someone had to edit both). The other number, `Driv
 number HAS moved takes the adapter down once, so an app-only release deliberately ships the driver
 package unchanged and `lkctl version` prints both numbers.
 
+## alpha 0.2.2 - LinkLocks that stay put, and a tray that behaves
+
+`dist\LinkLock-Setup-0.2.2-alpha.exe`. Driver package unchanged (`DriverVer 12/03/2026,0.2.0.0`): this
+is an app + tool release.
+
+Packaging: the installer no longer puts `README.md` or `CHANGELOG.md` into `C:\Program Files\LinkLock\docs`
+(only `LICENSE` stays there) and the wizard no longer offers to open a read-me or adds a "Read me"
+Start Menu shortcut; an upgrade over an earlier 0.2.x deletes those leftovers. The documents live in
+the GitHub repository.
+
+Feedback on 0.2.1: the first Samsung linked, the second did not, and switching a LinkLock off was hit
+and miss. The user's `lktray.log` said why, and it was the guard, not the pairing recipe:
+
+- **Mirrors were matched to panels by size.** Both Samsungs run 3840x2160, so "turn LinkLock on" for
+  the second one logged "a LinkLock display of 3840x2160 is already kept for it" (the first one's) and
+  returned before any display was made or any clone was asked for.
+- **A mirror budget re-ranked the panels.** `max_mirrors` and the ranking in `AssignPanels` decided
+  which panel got which slot, so switching one panel off could create a display for another, and
+  switching the other off removed nothing.
+- **Two threads ran the engine with no lock.** The window thread (a click) and the watch thread (every
+  5 s) both ran `EnsureMirrors`, and their `lkctl set` calls interleaved.
+
+**New engine** (`app\lktray.cpp`, replacing about 2100 lines of the 0.1 guard: takeover records,
+mirror budget, size matching, unpairable-slot heuristics):
+
+- **One engine thread** makes every change to the display set. The window's buttons ask it for a pass
+  and wait (the window keeps pumping messages so `WM_DISPLAYCHANGE` broadcasts are not stalled), and a
+  display change wakes it at once.
+- **Every linked panel owns a slot for good.** `[pairs]` in `%LOCALAPPDATA%\LinkLock\lktray.ini`
+  holds panel -> slot with the panel's mode, physical size, name and when it was last linked. The same
+  panel gets the same slot - so the same monitor identity, the same EDID and the same Windows
+  display-database entry - every time. A new panel takes a free slot, or the one whose panel was
+  unlinked longest ago; a linked panel's slot is never taken.
+- **Generated, saved EDIDs.** Each slot gets a 128-byte EDID 1.4 written to
+  `%LOCALAPPDATA%\LinkLock\edid\slotN.bin`: vendor `LLK`, product `0x4C00+slot`, name `LinkLock N`
+  (standalone displays: `LinkLock V1..V4`), the panel's physical size, and the slot's mode as the first
+  detailed timing - the one timing the driver's `LkParseMonitorDescription` reads. The file is
+  rewritten only when its bytes would change. A slot that does not arrive with its EDID falls back to
+  the EDID-less monitor 0.2.1 proved and remembers that (`noEdid`). Modes whose pixel clock does not
+  fit an EDID timing (4K above ~100 Hz, 8K) get no EDID.
+- **A slot whose mode or EDID has to change is taken out first and made again**: the driver keeps a
+  live monitor's identity and only applies a new one to a monitor it creates.
+- **Pairing by slot, not by size.** For every linked panel on the desktop whose slot's display does not
+  share the panel's source, the engine runs `lkctl display clone`. Three refusals and that slot leaves
+  the set until LinkLock is turned on for the panel again, so no unpaired canvas lingers next to the
+  panels.
+- **Off means off.** "Turn LinkLock off" drops the panel from the wanted set and its display departs;
+  the slot and EDID stay remembered for the next time. A panel that is away (asleep, switched off) keeps
+  its display - holding its desktop area is the point - but no display is created for a panel that
+  is not there.
+- **Exit** removes the LinkLock displays and keeps the requests, so the next start brings the same
+  LinkLocks back. The tray's "Use LinkLock displays" switch removes or restores them in one pass.
+
+**Tray and startup:**
+
+- **Start with Windows starts the app, hidden.** The installer's "Start LinkLock in the background"
+  now writes the per-user Run value `"...\lktray.exe" --background` - the one the window's checkbox
+  reads and writes - and deletes 0.2.1's all-users value, which had no switch and could not be seen or
+  switched off from the app.
+- **The first run opens the window** (no settings file yet), and so does any start without
+  `--background` (Start menu, the wizard's "Start LinkLock now", which now runs unelevated).
+- **Single instance:** a second start by hand brings the running window to the front; a second logon
+  start exits quietly.
+- **Tooltip:** the icon now shows one (`NIF_SHOWTIP` was missing with `NOTIFYICON_VERSION_4`), and it
+  says what is going on: "LinkLock 0.2.2 - 2 of 2 display(s) linked".
+- The wizard no longer ships the developer's `lktray.ini`.
+
+**lkctl:** `set --edid/--name` take full paths (the per-entry store was 64 characters and would have
+cut `%LOCALAPPDATA%\...\slotN.bin`); `display edid` clears the extension count of the base block it
+hands over and re-checksums.
+
 ## alpha 0.2.1 - LinkLocks end to end
 
 `dist\LinkLock-Setup-0.2.1-alpha.exe`, 2,344,803 bytes,
