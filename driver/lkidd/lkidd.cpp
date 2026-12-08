@@ -341,58 +341,129 @@ HRESULT Direct3DDevice::Init()
 
 #pragma region SwapChainProcessor
 
-SwapChainProcessor::SwapChainProcessor(IDDCX_SWAPCHAIN hSwapChain, shared_ptr<Direct3DDevice> Device, HANDLE NewFrameEvent)
-    : m_hSwapChain(hSwapChain), m_Device(Device), m_hAvailableBufferEvent(NewFrameEvent)
+SwapChainProcessor::SwapChainProcessor(UINT Slot, IDDCX_SWAPCHAIN hSwapChain, LUID RenderAdapter, HANDLE NewFrameEvent)
+    : m_Slot(Slot), m_hSwapChain(hSwapChain), m_RenderAdapter(RenderAdapter),
+      m_hAvailableBufferEvent(NewFrameEvent), m_Draining(FALSE)
 {
-    m_hTerminateEvent.Attach(CreateEvent(nullptr, FALSE, FALSE, nullptr));
-    m_hThread.Attach(CreateThread(nullptr, 0, RunThread, this, 0, nullptr));
+    m_hTerminateEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    m_hReleasedEvent  = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    InitializeCriticalSection(&m_Guard);
 }
 
 SwapChainProcessor::~SwapChainProcessor()
 {
-    if (m_hTerminateEvent.Get() != nullptr)
+    if (m_hTerminateEvent != nullptr) { CloseHandle(m_hTerminateEvent); }
+    if (m_hReleasedEvent != nullptr)  { CloseHandle(m_hReleasedEvent); }
+    DeleteCriticalSection(&m_Guard);
+}
+
+shared_ptr<SwapChainProcessor> SwapChainProcessor::Start(UINT Slot, IDDCX_SWAPCHAIN hSwapChain,
+                                                         LUID RenderAdapter, HANDLE NewFrameEvent)
+{
+    auto Self = make_shared<SwapChainProcessor>(Slot, hSwapChain, RenderAdapter, NewFrameEvent);
+    HANDLE Thread = nullptr;
+    HMODULE Module = nullptr;
+    // Nothing waits for the thread to end, so it gets references of its own - to this object and to
+    // the dll - taken here, before it exists. RunThread gives both back.
+    if (Self->m_hTerminateEvent != nullptr && Self->m_hReleasedEvent != nullptr &&
+        GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, reinterpret_cast<LPCWSTR>(&RunThread), &Module))
     {
-        SetEvent(m_hTerminateEvent.Get());
+        auto* Ref = new shared_ptr<SwapChainProcessor>(Self);
+        Thread = CreateThread(nullptr, 0, RunThread, Ref, 0, nullptr);
+        if (Thread == nullptr) { delete Ref; FreeLibrary(Module); }
     }
-    if (m_hThread.Get() != nullptr)
+    if (Thread == nullptr)
     {
-        WaitForSingleObject(m_hThread.Get(), INFINITE);
+        // Deleting the swap-chain tells the OS it may generate a new one later.
+        LkLog(L"slot %u: no thread for the swap-chain (error %lu), dropping it", Slot, GetLastError());
+        Self->m_hSwapChain = nullptr;
+        WdfObjectDelete((WDFOBJECT)hSwapChain);
+        return nullptr;
+    }
+    CloseHandle(Thread);
+    return Self;
+}
+
+void SwapChainProcessor::Stop()
+{
+    SetEvent(m_hTerminateEvent);
+
+    IDDCX_SWAPCHAIN Orphan = nullptr;
+    EnterCriticalSection(&m_Guard);
+    const BOOL Draining = m_Draining;
+    if (!Draining)
+    {
+        Orphan = m_hSwapChain;
+        m_hSwapChain = nullptr;
+    }
+    LeaveCriticalSection(&m_Guard);
+
+    if (Draining)
+    {
+        WaitForSingleObject(m_hReleasedEvent, INFINITE);
+    }
+    else if (Orphan != nullptr)
+    {
+        LkLog(L"slot %u: swap-chain taken back while its device was still being created", m_Slot);
+        WdfObjectDelete((WDFOBJECT)Orphan);
     }
 }
 
 DWORD CALLBACK SwapChainProcessor::RunThread(LPVOID Argument)
 {
-    reinterpret_cast<SwapChainProcessor*>(Argument)->Run();
+    HMODULE Module = nullptr;
+    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                       reinterpret_cast<LPCWSTR>(&RunThread), &Module);
+    {
+        auto* Ref = reinterpret_cast<shared_ptr<SwapChainProcessor>*>(Argument);
+        shared_ptr<SwapChainProcessor> Self = *Ref;
+        delete Ref;
+        Self->Run();
+    }
+    if (Module != nullptr) { FreeLibraryAndExitThread(Module, 0); }
     return 0;
 }
 
 void SwapChainProcessor::Run()
 {
-    // Ask for the multimedia class of scheduling: this loop has to keep up with the
-    // compositor or the virtual display stalls.
-    DWORD AvTask = 0;
-    HANDLE AvTaskHandle = AvSetMmThreadCharacteristicsW(L"Display", &AvTask);
+    Direct3DDevice Device(m_RenderAdapter);
+    const ULONGLONG Began = GetTickCount64();
+    const HRESULT InitHr = Device.Init();
+    const ULONGLONG Took = GetTickCount64() - Began;
+    if (Took >= 2000) { LkLog(L"slot %u: the GPU took %llu ms to give a device", m_Slot, Took); }
 
-    RunCore();
+    EnterCriticalSection(&m_Guard);
+    const BOOL Mine = (m_hSwapChain != nullptr);
+    if (Mine) { m_Draining = TRUE; }
+    LeaveCriticalSection(&m_Guard);
+    if (!Mine) { return; }                  // Stop() took the swap-chain back meanwhile
+
+    if (FAILED(InitHr))
+    {
+        LkLog(L"slot %u: D3D init failed 0x%08X, dropping swap-chain", m_Slot, (unsigned)InitHr);
+    }
+    else
+    {
+        LkLog(L"slot %u: swap-chain running", m_Slot);
+        // Ask for the multimedia class of scheduling: this loop has to keep up with the
+        // compositor or the virtual display stalls.
+        DWORD AvTask = 0;
+        HANDLE AvTaskHandle = AvSetMmThreadCharacteristicsW(L"Display", &AvTask);
+        RunCore(Device);
+        if (AvTaskHandle != nullptr) { AvRevertMmThreadCharacteristics(AvTaskHandle); }
+    }
 
     // Always delete the swap-chain object when the loop ends, so the OS can hand us a
-    // new one if the display comes back.
-    if (m_hSwapChain != nullptr)
-    {
-        WdfObjectDelete((WDFOBJECT)m_hSwapChain);
-        m_hSwapChain = nullptr;
-    }
-
-    if (AvTaskHandle != nullptr)
-    {
-        AvRevertMmThreadCharacteristics(AvTaskHandle);
-    }
+    // new one if the display comes back. The D3D device goes after that, on this thread's time.
+    WdfObjectDelete((WDFOBJECT)m_hSwapChain);
+    m_hSwapChain = nullptr;
+    SetEvent(m_hReleasedEvent);
 }
 
-void SwapChainProcessor::RunCore()
+void SwapChainProcessor::RunCore(Direct3DDevice& Device)
 {
     ComPtr<IDXGIDevice> DxgiDevice;
-    HRESULT hr = m_Device->Device.As(&DxgiDevice);
+    HRESULT hr = Device.Device.As(&DxgiDevice);
     if (FAILED(hr)) { return; }
 
     IDARG_IN_SWAPCHAINSETDEVICE SetDevice = {};
@@ -417,7 +488,7 @@ void SwapChainProcessor::RunCore()
             LkLog(L"swapchain: SetDevice failed 0x%08X after %d attempts", (unsigned)hr, attempt + 1);
             return;
         }
-        if (WaitForSingleObject(m_hTerminateEvent.Get(), 50) == WAIT_OBJECT_0)
+        if (WaitForSingleObject(m_hTerminateEvent, 50) == WAIT_OBJECT_0)
         {
             return;
         }
@@ -425,12 +496,15 @@ void SwapChainProcessor::RunCore()
 
     for (;;)
     {
+        // Looked at for every frame, not only when there is none: Stop() is waiting for this loop.
+        if (WaitForSingleObject(m_hTerminateEvent, 0) == WAIT_OBJECT_0) { break; }
+
         IDARG_OUT_RELEASEANDACQUIREBUFFER Buffer = {};
         hr = IddCxSwapChainReleaseAndAcquireBuffer(m_hSwapChain, &Buffer);
 
         if (hr == E_PENDING)
         {
-            HANDLE WaitHandles[] = { m_hAvailableBufferEvent, m_hTerminateEvent.Get() };
+            HANDLE WaitHandles[] = { m_hAvailableBufferEvent, m_hTerminateEvent };
             DWORD WaitResult = WaitForMultipleObjects(ARRAYSIZE(WaitHandles), WaitHandles, FALSE, 16);
             if (WaitResult == WAIT_OBJECT_0 || WaitResult == WAIT_TIMEOUT)
             {
@@ -774,7 +848,7 @@ IndirectMonitorContext::IndirectMonitorContext(_In_ IDDCX_MONITOR Monitor, const
 
 IndirectMonitorContext::~IndirectMonitorContext()
 {
-    m_ProcessingThread.reset();
+    UnassignSwapChain();
 }
 
 UINT IndirectMonitorContext::ModeCount() const
@@ -808,30 +882,24 @@ UINT IndirectMonitorContext::BuildTargetModes(IDDCX_TARGET_MODE* Buffer, UINT Bu
     return m_ModeCount;
 }
 
+// Both run inside IddCx callbacks, which have about five seconds before IddCx ends the host process:
+// nothing here may wait for the GPU (see SwapChainProcessor).
 void IndirectMonitorContext::AssignSwapChain(IDDCX_SWAPCHAIN SwapChain, LUID RenderAdapter, HANDLE NewFrameEvent)
 {
-    m_ProcessingThread.reset();
+    UnassignSwapChain();
 
     LkLog(L"slot %u: swap-chain assigned, render adapter luid=%08X:%08X",
           m_Desired.Slot, (unsigned)RenderAdapter.HighPart, (unsigned)RenderAdapter.LowPart);
-    auto Device = make_shared<Direct3DDevice>(RenderAdapter);
-    HRESULT initHr = Device->Init();
-    if (FAILED(initHr))
-    {
-        // Deleting the swap-chain tells the OS it may generate a new one later.
-        LkLog(L"slot %u: D3D init failed 0x%08X, dropping swap-chain", m_Desired.Slot, (unsigned)initHr);
-        WdfObjectDelete((WDFOBJECT)SwapChain);
-    }
-    else
-    {
-        m_ProcessingThread.reset(new SwapChainProcessor(SwapChain, Device, NewFrameEvent));
-        LkLog(L"slot %u: swap-chain running", m_Desired.Slot);
-    }
+    m_Processor = SwapChainProcessor::Start(m_Desired.Slot, SwapChain, RenderAdapter, NewFrameEvent);
 }
 
 void IndirectMonitorContext::UnassignSwapChain()
 {
-    m_ProcessingThread.reset();
+    if (m_Processor)
+    {
+        m_Processor->Stop();
+        m_Processor.reset();
+    }
 }
 
 #pragma endregion

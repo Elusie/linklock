@@ -272,6 +272,7 @@ UINT ReadPanels(Panel* out, UINT max)
                 unsigned src = 0xFFFFFFFF, srcad = 0;
                 if (FieldU(line, L"|src=", &src)) { p.src = (UINT32)src; }
                 if (FieldU(line, L"|srcad=", &srcad)) { p.srcad = (UINT32)srcad; }
+                FieldStr(line, L"|mon=", p.mon, ARRAYSIZE(p.mon));
                 out[count++] = p;
             }
         }
@@ -1253,8 +1254,12 @@ static bool AdoptPairs(const Panel* panels, UINT pc, const UINT32* linked, int l
         wchar_t prevName[64];
         StringCchCopyW(prevName, ARRAYSIZE(prevName), a.name);
         const ULONGLONG prevUsed = a.used;
-        Log(L"engine: Windows paired %s (t=%u) with LinkLock %d instead of LinkLock %d - the slot follows "
-            L"the pair", p->name, id, got + 1, s + 1);
+        if (s < 0) { Log(L"engine: %s (t=%u) is already mirrored with LinkLock %d - that is its slot now", p->name, id, got + 1); }
+        else
+        {
+            Log(L"engine: Windows paired %s (t=%u) with LinkLock %d instead of LinkLock %d - the slot follows "
+                L"the pair", p->name, id, got + 1, s + 1);
+        }
         if (s >= 0)
         {
             // The two swap owners (or the old slot becomes free when the adopted one had nobody).
@@ -1272,6 +1277,231 @@ static bool AdoptPairs(const Panel* panels, UINT pc, const UINT32* linked, int l
     return changed;
 }
 
+// ------------------------------------------------ who a linked panel is (0.2.9)
+//
+// Everything above names a panel by its target id, which is a connector on a GPU: after the GPU was
+// changed on 2026-12-07 the Samsungs went from 37125/37123 to 33027/33029, and LinkLock had two links
+// to panels that no longer existed and two strangers on the desk. The ids stay the working names, but
+// the app now also remembers WHO was on each linked id (Panel::mon, kept in lktray.ini [monitors]) and
+// moves its records when that monitor turns up under another id. All moves are made at once, because
+// monitors can trade places: 33027 has been either Samsung on this machine.
+//
+// Careful on purpose, because a wrong move puts a LinkLock on a screen nobody asked for:
+//  - only monitors with a serial of their own have a Panel::mon; the others go by connector as before;
+//  - a monitor seen on two ids at once (two cables, or two units sharing a serial) is a "twin" and is
+//    never moved again;
+//  - when a linked id now carries a different monitor and the linked one is nowhere to be seen, the
+//    record is parked under an id no connector can have, so the newcomer does not inherit the link.
+struct Known
+{
+    UINT32 id = 0;
+    wchar_t mon[40] = L"";
+};
+static Known gKnown[20];
+static int gKnownCount = 0;
+static wchar_t gTwins[512] = L"";             // ";SAM:X;SAM:Y;"
+static bool gPruneOnce = false;               // the settings are from before 0.2.9 (no [monitors] yet)
+
+static Known* KnownFor(UINT32 id)
+{
+    for (int i = 0; i < gKnownCount; i++) { if (gKnown[i].id == id) { return &gKnown[i]; } }
+    return nullptr;
+}
+
+static bool IsTwin(const wchar_t* mon)
+{
+    wchar_t k[44];
+    StringCchPrintfW(k, ARRAYSIZE(k), L";%s;", mon);
+    return wcsstr(gTwins, k) != nullptr;
+}
+
+static UINT32 ParkedId(const wchar_t* mon)
+{
+    UINT32 h = 2166136261u;
+    for (const wchar_t* c = mon; *c; c++) { h = (h ^ (UINT32)*c) * 16777619u; }
+    return 0xFE000000u | (h & 0x00FFFFFFu);
+}
+
+static void SaveKnown(void)
+{
+    if (g_view) { return; }
+    WritePrivateProfileStringW(L"monitors", nullptr, nullptr, g_ini);
+    WritePrivateProfileStringW(L"monitors", L"format", L"1", g_ini);
+    for (int i = 0; i < gKnownCount; i++)
+    {
+        wchar_t key[16];
+        StringCchPrintfW(key, ARRAYSIZE(key), L"%u", gKnown[i].id);
+        WritePrivateProfileStringW(L"monitors", key, gKnown[i].mon, g_ini);
+    }
+    // (an empty value would delete the key, and a missing key reads back as "no twins")
+    if (gTwins[0] != L'\0') { WritePrivateProfileStringW(L"monitors", L"twins", gTwins, g_ini); }
+}
+
+static void LoadKnown(void)
+{
+    gKnownCount = 0;
+    gPruneOnce = (GetPrivateProfileIntW(L"monitors", L"format", 0, g_ini) == 0);
+    GetPrivateProfileStringW(L"monitors", L"twins", L"", gTwins, ARRAYSIZE(gTwins), g_ini);
+    wchar_t keys[1024] = L"";
+    GetPrivateProfileStringW(L"monitors", nullptr, L"", keys, ARRAYSIZE(keys), g_ini);
+    for (const wchar_t* k = keys; *k != L'\0' && gKnownCount < (int)ARRAYSIZE(gKnown); k += wcslen(k) + 1)
+    {
+        const UINT32 id = (UINT32)wcstoul(k, nullptr, 10);
+        if (id == 0) { continue; }
+        Known& n = gKnown[gKnownCount];
+        n = Known();
+        n.id = id;
+        GetPrivateProfileStringW(L"monitors", k, L"", n.mon, ARRAYSIZE(n.mon), g_ini);
+        if (n.mon[0] != L'\0') { gKnownCount++; }
+    }
+}
+
+// Bring the records in line with the monitors that are here. Engine thread only; returns true when a
+// link or a slot changed its panel id.
+static bool FollowMonitors(const Panel* panels, UINT pc)
+{
+    bool dirty = false;
+
+    // Two ids with one identity at the same moment: a twin from now on.
+    for (UINT i = 0; i < pc; i++)
+    {
+        if (panels[i].linklock || panels[i].id == 0 || panels[i].mon[0] == L'\0' || IsTwin(panels[i].mon)) { continue; }
+        for (UINT k = i + 1; k < pc; k++)
+        {
+            if (panels[k].linklock || panels[k].id == 0 || panels[k].id == panels[i].id ||
+                wcscmp(panels[k].mon, panels[i].mon) != 0)
+            {
+                continue;
+            }
+            if (gTwins[0] == L'\0') { StringCchCopyW(gTwins, ARRAYSIZE(gTwins), L";"); }
+            StringCchCatW(gTwins, ARRAYSIZE(gTwins), panels[i].mon);
+            StringCchCatW(gTwins, ARRAYSIZE(gTwins), L";");
+            Log(L"monitors: %s is connected twice (t=%u and t=%u) - it goes by its connector", panels[i].mon,
+                panels[i].id, panels[k].id);
+            dirty = true;
+            break;
+        }
+    }
+
+    // Where does each known monitor sit now?
+    UINT32 from[20], to[20];
+    int n = 0;
+    for (int i = 0; i < gKnownCount; i++)
+    {
+        const Known& kn = gKnown[i];
+        const Panel* here = FindPhysical(panels, pc, kn.id);
+        if (IsTwin(kn.mon) || (here != nullptr && (here->mon[0] == L'\0' || wcscmp(here->mon, kn.mon) == 0)))
+        {
+            continue;
+        }
+        UINT32 target = 0;
+        for (UINT k = 0; k < pc; k++)
+        {
+            if (!panels[k].linklock && panels[k].id != 0 && wcscmp(panels[k].mon, kn.mon) == 0) { target = panels[k].id; }
+        }
+        if (target == 0)
+        {
+            if (here == nullptr) { continue; }          // simply away
+            // Surely another unit: both show a serial text, or the maker differs. Anything less can be
+            // the same monitor describing itself differently on another input, and keeps its link.
+            const bool bothText = (wcschr(here->mon, L':') != nullptr && wcschr(kn.mon, L':') != nullptr);
+            if (!bothText && wcsncmp(here->mon, kn.mon, 3) == 0) { continue; }
+            target = ParkedId(kn.mon);
+        }
+        Log(target >= 0xFE000000u ? L"monitors: t=%u is another monitor now; the link of %s waits for it (as t=%u)"
+                                  : L"monitors: t=%u was %s, which is on t=%u now - its LinkLock moves with it",
+            kn.id, kn.mon, target);
+        from[n] = kn.id; to[n] = target; n++;
+    }
+
+    bool moved = false;
+    if (n > 0)
+    {
+        auto map = [&](UINT32 id) { for (int i = 0; i < n; i++) { if (from[i] == id) { return to[i]; } } return id; };
+
+        EnterCriticalSection(&gState);
+        int c = 0;
+        for (int i = 0; i < g_set.linkedCount; i++)
+        {
+            const UINT32 id = map(g_set.linked[i]);
+            if (!IsLinkedIn(g_set.linked, c, id)) { g_set.linked[c++] = id; }
+        }
+        g_set.linkedCount = c;
+        gTryCount = 0;                                  // attempts belonged to the old ids
+        LeaveCriticalSection(&gState);
+
+        for (int s = 0; s < kVirtSlotBase; s++) { if (gMem[s].panel != 0) { gMem[s].panel = map(gMem[s].panel); } }
+        // The same monitor can have been linked under both ids: the slot used last is its slot.
+        for (int s = 0; s < kVirtSlotBase; s++)
+        {
+            for (int q = s + 1; q < kVirtSlotBase; q++)
+            {
+                if (gMem[s].panel == 0 || gMem[s].panel != gMem[q].panel) { continue; }
+                gMem[gMem[s].used >= gMem[q].used ? q : s] = SlotMem();
+            }
+        }
+        for (int i = 0; i < gKnownCount; i++) { gKnown[i].id = map(gKnown[i].id); }
+        moved = true;
+    }
+
+    // A link without a slot whose panel is not here and was never identified is a leftover of an older
+    // version (a port of a GPU that is gone). It can do nothing but make the tooltip say "2 of 4".
+    // Looked for once, when the settings come from before 0.2.9.
+    const bool prune = gPruneOnce;
+    if (gPruneOnce) { gPruneOnce = false; dirty = true; }
+    EnterCriticalSection(&gState);
+    int c = 0;
+    for (int i = 0; i < g_set.linkedCount; i++)
+    {
+        const UINT32 id = g_set.linked[i];
+        if (prune && MemSlotOf(id) < 0 && KnownFor(id) == nullptr && FindPhysical(panels, pc, id) == nullptr)
+        {
+            Log(L"monitors: dropped the link to t=%u - no such display, no slot and no identity", id);
+            moved = true;
+            continue;
+        }
+        g_set.linked[c++] = id;
+    }
+    g_set.linkedCount = c;
+    UINT32 linked[16];
+    memcpy(linked, g_set.linked, sizeof(linked));
+    LeaveCriticalSection(&gState);
+
+    // Remember who is on every linked id and every slot's id; forget the rest.
+    Known next[20];
+    int nn = 0;
+    auto keep = [&](UINT32 id)
+    {
+        if (id == 0 || nn >= (int)ARRAYSIZE(next)) { return; }
+        for (int i = 0; i < nn; i++) { if (next[i].id == id) { return; } }
+        const Panel* p = FindPhysical(panels, pc, id);
+        const Known* k = KnownFor(id);
+        const wchar_t* mon = (p != nullptr && p->mon[0] != L'\0') ? p->mon : (k != nullptr ? k->mon : L"");
+        if (mon[0] == L'\0') { return; }
+        next[nn].id = id;
+        StringCchCopyW(next[nn].mon, ARRAYSIZE(next[nn].mon), mon);
+        nn++;
+    };
+    for (int i = 0; i < c; i++) { keep(linked[i]); }
+    for (int s = 0; s < kVirtSlotBase; s++) { keep(gMem[s].panel); }
+    if (nn != gKnownCount) { dirty = true; }
+    for (int i = 0; i < nn && !dirty; i++)
+    {
+        dirty = (next[i].id != gKnown[i].id || wcscmp(next[i].mon, gKnown[i].mon) != 0);
+    }
+    for (int i = 0; i < nn; i++) { gKnown[i] = next[i]; }
+    gKnownCount = nn;
+
+    if (moved) { SaveSettings(); SaveMemory(); }
+    if (moved || dirty) { SaveKnown(); }
+    return moved;
+}
+
+// Does the adapter answer? Written by the engine, read by the window, which says so instead of letting
+// a click look ignored (2026-12-08 07:32: "Turn LinkLock on" while the driver was restarting).
+static volatile bool gAdapterDown = false;
+bool LinkLockDriverDown(void) { return gAdapterDown; }
+
 // ------------------------------------------------ the layout keeper (0.2.7)
 //
 // Windows keeps one layout per set of connected monitors and builds a default for a set it has not
@@ -1288,6 +1518,8 @@ static bool AdoptPairs(const Panel* panels, UINT pc, const UINT32* linked, int l
 static UINT32 gLayoutKey = 0;               // the connected set seen at the last pass (0 = none yet)
 static ULONGLONG gLayoutAppliedAt = 0;      // tick of the keeper's last apply
 static int gLayoutEnforced = 0;             // re-applies since that apply
+static int gLayoutFailed = 0;               // refused applies in a row for the change being handled
+static bool gLayoutHalf = false;            // the last look found a display without a monitor
 static bool gLastPassQuiet = false;         // the previous pass changed nothing
 
 static void LayoutDir(wchar_t* out, size_t chars)
@@ -1312,7 +1544,7 @@ static void ForgetLayouts(void)
     FindClose(h);
 }
 
-// Returns true when the keeper changed the desktop.
+// Returns true when the keeper changed the desktop, or is not done with it.
 static bool TendLayout(void)
 {
     const ULONGLONG now = GetTickCount64();
@@ -1333,10 +1565,17 @@ static bool TendLayout(void)
     const wchar_t* k = wcsstr(out, L"key=");
     if (k == nullptr) { return false; }
     const UINT32 key = (UINT32)wcstoul(k + 4, nullptr, 16);
+    gLayoutHalf = (key == 0);
+    if (gLayoutHalf) { return false; }  // a desktop in the middle of a change: look again next pass
+    const bool failed = (wcsstr(k, L" failed") != nullptr);
     const bool setChanged = (gLayoutKey != 0 && key != gLayoutKey);
     const bool applied = (wcsstr(k, L" applied") != nullptr || wcsstr(k, L" derived") != nullptr);
     const bool quietLine = (wcsstr(k, L" same") != nullptr) && !setChanged;
-    gLayoutKey = key;
+    // Refused: Windows was still moving (2026-12-08 07:31:42, validate -> 87 while the adapter went
+    // down; the same layout was accepted later). The old set is kept as the previous one, so the next
+    // two passes try again before Windows' layout is accepted and remembered.
+    const bool again = failed && setChanged && ++gLayoutFailed < 3;
+    if (!again) { gLayoutKey = key; gLayoutFailed = 0; }
 
     if (applied)
     {
@@ -1347,9 +1586,9 @@ static bool TendLayout(void)
     if (!quietLine)
     {
         for (wchar_t* c = out; *c; c++) { if (*c == L'\r') { *c = L' '; } if (*c == L'\n') { *c = L'|'; } }
-        Log(L"layout: %s", out);
+        Log(L"layout: %s%s", out, again ? L" - trying again" : L"");
     }
-    return applied;
+    return applied || again;
 }
 
 // One pass of the engine. Runs on the engine thread only.
@@ -1381,11 +1620,30 @@ static void Reconcile(const wchar_t* why)
         UINT sc = 0;
         if (!ReadSlotsOk(slots, ARRAYSIZE(slots), &sc))
         {
-            static bool said = false;
-            if (!said) { Log(L"engine: the LinkLock adapter does not answer (lkctl query) - nothing to do"); said = true; }
+            gLastPassQuiet = false;     // a desktop without its LinkLock displays is nothing to remember
+            if (!gAdapterDown)
+            {
+                Log(L"engine: the LinkLock adapter does not answer (lkctl query) - waiting for the driver");
+                gAdapterDown = true;
+                PostTip(true);
+            }
             return;
         }
+        if (gAdapterDown)
+        {
+            Log(L"engine: the LinkLock adapter answers again");
+            gAdapterDown = false;
+            anyChange = true;
+        }
         if (pc == 0) { return; }        // a display query during logon can come back empty
+        if (enabled && FollowMonitors(panels, pc))
+        {
+            anyChange = true;
+            EnterCriticalSection(&gState);
+            linkedCount = g_set.linkedCount;
+            memcpy(linked, g_set.linked, sizeof(linked));
+            LeaveCriticalSection(&gState);
+        }
         if (enabled && AdoptPairs(panels, pc, linked, linkedCount)) { SaveMemory(); }
 
         // ---- 1. the wanted set
@@ -1671,7 +1929,7 @@ static void Reconcile(const wchar_t* why)
         if (changed) { anyChange = true; }
         if (!again) { break; }
     }
-    gLastPassQuiet = !anyChange;
+    gLastPassQuiet = !anyChange && !gLayoutHalf;
     PostTip(anyChange);
 }
 
@@ -2025,6 +2283,10 @@ static void PostTip(bool changed)
     {
         StringCchCopyW(tip, ARRAYSIZE(tip), L"LinkLock " LK_VERSION_TEXT_W L" - switched off");
     }
+    else if (gAdapterDown)
+    {
+        StringCchCopyW(tip, ARRAYSIZE(tip), L"LinkLock " LK_VERSION_TEXT_W L" - the driver is restarting");
+    }
     else if (linkedCount == 0 && virtN == 0)
     {
         StringCchCopyW(tip, ARRAYSIZE(tip), L"LinkLock " LK_VERSION_TEXT_W L" - no display linked");
@@ -2270,6 +2532,7 @@ int APIENTRY wWinMain(HINSTANCE, HINSTANCE, LPWSTR cmdLine, int)
     const bool firstRun = (GetFileAttributesW(g_ini) == INVALID_FILE_ATTRIBUTES);
     LoadSettings();
     LoadMemory();
+    LoadKnown();
     if (g_view)
     {
         // Nothing in this process may reach the display set. Switching LinkLock off locally is the

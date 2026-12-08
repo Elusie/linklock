@@ -8,6 +8,36 @@ disagreeing precisely because someone had to edit both). The other number, `Driv
 number HAS moved takes the adapter down once, so an app-only release deliberately ships the driver
 package unchanged and `lkctl version` prints both numbers.
 
+## alpha 0.2.9 - a slow GPU no longer takes the driver down, and links follow the monitor
+
+`dist\LinkLock-Setup-0.2.9-alpha.exe`. **New driver package** (`DriverVer 12/08/2026,0.2.1.0`).
+Installing it blinks the displays once, as every install does.
+
+Report from the dev desktop, the morning after a GPU swap: the LinkLock displays were gone after a
+wake, could not be turned on, and came back by themselves about two minutes later. Afterwards a
+display that was being mirrored was shown as off.
+
+- **Why:** the crash dump shows the driver waiting inside `D3D11CreateDevice` while Windows ended it
+  for not answering, about six seconds after the wake. Why the GPU was that slow is not known.
+- **Driver: the GPU device is created on the swap-chain's own thread.** The calls from Windows return
+  at once, however long the GPU takes. If Windows takes the display back meanwhile, the swap-chain is
+  handed back and the late device is thrown away. A device that takes 2 s or more is logged. The frame
+  loop now also looks for "stop" on every frame.
+- **App: a link belongs to the monitor, not to the port.** Links were stored by Windows' target id,
+  which is a GPU connector. The app now also remembers each monitor's maker and serial (`[monitors]` in
+  `lktray.ini`) and moves the link when that monitor turns up on another port or GPU. If another
+  monitor takes the port, the link waits for its own. Monitors without a usable serial, and one
+  monitor connected by two cables, still go by connector.
+- **App:** links left over from ports of a GPU that is gone are dropped once, at the upgrade.
+- **Window:** says when the LinkLock driver is restarting, and that the link is made as soon as it is
+  back. A display that is mirrored without being turned on in LinkLock is shown as mirrored, not off.
+- **Layout keeper:** does not remember a desktop that is halfway through a change or whose driver is
+  down, and tries a refused layout up to three times before accepting Windows' own.
+
+Tested with the driver's swap-chain code and the app's link code compiled against stand-ins (a GPU that
+takes 3 s, one that refuses, 3000 racing start/stop rounds; GPU swap, swapped cables, duplicate
+serials). The new driver had not run on real hardware when this was released.
+
 ## alpha 0.2.8 - the layout keeper: one linked monitor going off no longer scrambles the rest
 
 `dist\LinkLock-Setup-0.2.8-alpha.exe`. Driver package unchanged (`DriverVer 12/03/2026,0.2.0.0`):

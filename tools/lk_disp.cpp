@@ -1694,6 +1694,52 @@ static int CmdDisplayScale(UINT32 targetId, int percent, bool toggle)
     return (after == percent) ? 0 : 1;
 }
 
+// Who a monitor is, whatever GPU or port it hangs on: "SAM:ABCD123456" (maker + the serial text in
+// its EDID), or "ENC3292#01369BFC" (maker, model, serial number) when there is no text. Empty when the
+// monitor says nothing usable. Measured 2026-12-08: both Samsungs carry the SAME serial number
+// (30413444) and differ only in the text, and one of them has shown up as model 7692 and as 768B - so
+// the text decides and the model is left out of it. Serial numbers that are fillers (0, 01010101 on
+// the PVM, 00010000 on the TV) name a model, not a unit, and do not count.
+static void MonitorIdentity(const wchar_t* monitorPath, wchar_t* out, size_t cch)
+{
+    out[0] = L'\0';
+    wchar_t inst[300], sub[600];
+    if (!InstancePathFromMonitorPath(monitorPath, inst, ARRAYSIZE(inst))) { return; }
+    StringCchPrintfW(sub, ARRAYSIZE(sub), L"SYSTEM\\CurrentControlSet\\Enum\\%s\\Device Parameters", inst);
+    BYTE e[1024];
+    DWORD size = sizeof(e);
+    if (RegGetValueW(HKEY_LOCAL_MACHINE, sub, L"EDID", RRF_RT_REG_BINARY, nullptr, e, &size) != ERROR_SUCCESS ||
+        size < LK_EDID_BYTES)
+    {
+        return;
+    }
+    const UINT v = ((UINT)e[8] << 8) | e[9];
+    const wchar_t maker[4] = { (wchar_t)(L'@' + ((v >> 10) & 31)), (wchar_t)(L'@' + ((v >> 5) & 31)),
+                               (wchar_t)(L'@' + (v & 31)), 0 };
+    for (int o = 54; o <= 108; o += 18)
+    {
+        if (e[o] != 0 || e[o + 1] != 0 || e[o + 3] != 0xFF) { continue; }
+        wchar_t text[14] = L"";
+        int n = 0;
+        bool telling = false;          // "0000000000000" is a filler too
+        for (int i = 0; i < 13 && e[o + 5 + i] != 0x0A && e[o + 5 + i] != 0; i++)
+        {
+            const BYTE c = e[o + 5 + i];
+            const bool plain = (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '-';
+            if (!plain) { continue; }
+            if (n > 0 && text[0] != (wchar_t)c) { telling = true; }
+            text[n++] = (wchar_t)c;
+        }
+        text[n] = L'\0';
+        if (n >= 4 && telling) { StringCchPrintfW(out, cch, L"%s:%s", maker, text); return; }
+    }
+    const UINT32 serial = e[12] | ((UINT32)e[13] << 8) | ((UINT32)e[14] << 16) | ((UINT32)e[15] << 24);
+    if ((serial & 0xFFFF) != 0 && serial > 0xFFFF && serial != 0x01010101 && serial != 0xFFFFFFFF)
+    {
+        StringCchPrintfW(out, cch, L"%s%04X#%08X", maker, e[10] | ((UINT)e[11] << 8), serial);
+    }
+}
+
 static int CmdDisplayPanels(bool json)
 {
     LK_TOPO topo = {};
@@ -1811,12 +1857,14 @@ static int CmdDisplayPanels(bool json)
             UINT bits = 0;
             const wchar_t* enc = L"";
             const bool colour = AdvancedColor(p.targetInfo.adapterId, p.targetInfo.id, &bits, &enc);
+            wchar_t mon[40] = L"";
+            if (wcscmp(owner, L"physical") == 0) { MonitorIdentity(dev, mon, ARRAYSIZE(mon)); }
             wprintf(L"t=%u|name=%s|mode=%s|x=%ld|y=%ld|w=%lu|h=%lu|conn=%s|owner=%s"
-                    L"|bits=%u|enc=%s|src=%u|srcad=%08x|with=%s|clone=%s|tagged=%s\n",
+                    L"|bits=%u|enc=%s|src=%u|srcad=%08x|with=%s|clone=%s|tagged=%s|mon=%s\n",
                     p.targetInfo.id, name, mode, x, y, w, h,
                     TechName(p.targetInfo.outputTechnology), owner,
                     colour ? bits : 0, colour ? enc : L"",
-                    p.sourceInfo.id, p.sourceInfo.adapterId.LowPart, shared, clone, tagged);
+                    p.sourceInfo.id, p.sourceInfo.adapterId.LowPart, shared, clone, tagged, mon);
             continue;
         }
 

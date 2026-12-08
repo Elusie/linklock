@@ -1063,10 +1063,27 @@ static void DrawLinkPage(HDC dc)
         }
         else
         {
-            Chip(dc, x, y, asked ? L"LinkLock not attached" : L"LinkLock off",
+            // Mirrored without being asked for (Windows replayed an old pair): "off" would be untrue.
+            const bool down = LinkLockDriverDown();
+            const bool mirrored = !asked && LinkLockLive(gPanels, gPanelCount, p->id);
+            Chip(dc, x, y, down ? L"driver restarting" : mirrored ? L"mirrored, not turned on"
+                                : asked ? L"LinkLock not attached" : L"LinkLock off",
                  Mix(gPal.panel, gPal.bg, 45), gPal.panelEdge, gPal.muted);
             y += S(gUi, 26);
-            if (asked)
+            if (down)
+            {
+                Text(dc, x, y, w, gFontSmall, gPal.muted, DT_LEFT | DT_WORDBREAK,
+                     L"The LinkLock driver is not answering. Windows normally restarts it within a minute "
+                     L"or two, and the LinkLock displays you had come back by themselves.");
+            }
+            else if (mirrored)
+            {
+                Text(dc, x, y, w, gFontSmall, gPal.muted, DT_LEFT | DT_WORDBREAK,
+                     L"Windows is mirroring a LinkLock display with this screen, but LinkLock is not "
+                     L"turned on for it, so the mirror is not kept if it goes away. Turning LinkLock on "
+                     L"keeps the mirror that is there.");
+            }
+            else if (asked)
             {
                 // The request is stored and the driver has nothing on this area. Say which of the
                 // two it is rather than let the card look switched on.
@@ -2008,6 +2025,11 @@ static void RunOp(HWND h, Op op)
                              L"LinkLock is on for %s - a LinkLock display of %ux%u is mirrored with "
                              L"it, so this area keeps its windows when the screen drops out.",
                              who, pickedW, pickedH);
+        }
+        else if (on && LinkLockDriverDown())
+        {
+            StringCchPrintfW(status, ARRAYSIZE(status),
+                             L"The LinkLock driver is restarting - %s is linked as soon as it is back.", who);
         }
         else
         {

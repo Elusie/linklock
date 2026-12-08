@@ -132,7 +132,7 @@ namespace LinkLock
         UINT           m_ModeCount;
         BOOL           m_Arrived;
         DWORD          m_TargetId;
-        std::unique_ptr<class SwapChainProcessor> m_ProcessingThread;
+        std::shared_ptr<class SwapChainProcessor> m_Processor;
     };
 
     /// D3D device on the render adapter that IddCx hands us for a swap-chain.
@@ -150,22 +150,39 @@ namespace LinkLock
 
     /// Drains the swap-chain: the OS presents the composited desktop of a virtual
     /// display here; we release the buffer and tell the OS the frame is done.
+    ///
+    /// Everything that can be slow happens on this object's own thread, never in an IddCx callback.
+    /// Up to driver 0.2.0 the D3D device was created inside EvtIddCxMonitorAssignSwapChain; on
+    /// 2026-12-08 the GPU took more than 5 s to answer after a wake, IddCx's watchdog ended the host
+    /// (event 10121, dump: callback thread in D3D11CreateDevice) and both displays were gone for 100 s.
+    ///
+    /// The same wait must not move into Unassign either, so Stop() does not wait for a thread that is
+    /// still creating its device: that thread has not touched the swap-chain yet, so Stop() takes the
+    /// swap-chain back, deletes it, and leaves the thread to finish on its own. The thread keeps this
+    /// object (shared_ptr) and the dll (module reference) alive until it is done.
     class SwapChainProcessor
     {
     public:
-        SwapChainProcessor(IDDCX_SWAPCHAIN hSwapChain, std::shared_ptr<Direct3DDevice> Device, HANDLE NewFrameEvent);
+        SwapChainProcessor(UINT Slot, IDDCX_SWAPCHAIN hSwapChain, LUID RenderAdapter, HANDLE NewFrameEvent);
         ~SwapChainProcessor();
+
+        static std::shared_ptr<SwapChainProcessor> Start(UINT Slot, IDDCX_SWAPCHAIN hSwapChain,
+                                                         LUID RenderAdapter, HANDLE NewFrameEvent);
+        void Stop();     // on return nothing uses the swap-chain any more, and it is deleted
 
     private:
         static DWORD CALLBACK RunThread(LPVOID Argument);
         void Run();
-        void RunCore();
+        void RunCore(Direct3DDevice& Device);
 
-        IDDCX_SWAPCHAIN m_hSwapChain;
-        std::shared_ptr<Direct3DDevice> m_Device;
-        HANDLE m_hAvailableBufferEvent;
-        Microsoft::WRL::Wrappers::Thread m_hThread;
-        Microsoft::WRL::Wrappers::Event m_hTerminateEvent;
+        UINT             m_Slot;
+        IDDCX_SWAPCHAIN  m_hSwapChain;       // whoever clears it (under m_Guard) deletes it
+        LUID             m_RenderAdapter;
+        HANDLE           m_hAvailableBufferEvent;
+        HANDLE           m_hTerminateEvent;  // manual reset: stop draining
+        HANDLE           m_hReleasedEvent;   // manual reset: the thread is done with the swap-chain
+        CRITICAL_SECTION m_Guard;
+        BOOL             m_Draining;         // the thread owns the swap-chain (device is ready)
     };
 
     // ---------------------------------------------------------------------------

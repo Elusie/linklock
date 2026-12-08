@@ -109,7 +109,14 @@ namespace lklayout
     {
         if (!lkclone::Query(QDC_ONLY_ACTIVE_PATHS | QDC_VIRTUAL_MODE_AWARE, L.va)) { return false; }
         L.mon.clear();
-        for (auto& p : L.va.paths) { L.mon.push_back(MonitorOf(p)); }
+        for (auto& p : L.va.paths)
+        {
+            // A display on its way in or out is still a path but has no monitor any more. Compared or
+            // remembered like that, it made the keeper "correct" a desktop that was only half there
+            // (0.2.8 log, 19:38 and 21:33: "    : on -> off"). Look again at the next pass instead.
+            L.mon.push_back(MonitorOf(p));
+            if (L.mon.back().empty()) { return false; }
+        }
         L.set = ConnectedSet();
         return true;
     }
@@ -355,7 +362,8 @@ namespace lklayout
     //            change - the app asks only when nothing has moved for a while)
     //   enforce: within a short time after an own apply, put the remembered layout back again if
     //            Windows re-laid the desktop once more
-    // Prints "key=XXXXXXXX" and one of "same", "recorded", "applied", "derived", "left".
+    // Prints "key=XXXXXXXX" and one of "same", "recorded", "applied", "derived",
+    // "failed" (Windows refused or undid it: the app asks again), "left".
     inline int Tend(const wchar_t* dir, UINT32 prevKey, bool record, bool enforce)
     {
         Layout cur;
@@ -371,7 +379,7 @@ namespace lklayout
                 wprintf(L"Windows re-laid the desktop again; the remembered layout:\n");
                 SameLayout(cur, mem, true);
                 int rc = Put(mem, L"put back");
-                wprintf(L"key=%08X %s\n", key, rc == 0 ? L"applied" : L"left");
+                wprintf(L"key=%08X %s\n", key, rc == 0 ? L"applied" : L"failed");
                 return rc;
             }
             if (record && (!have || !SameLayout(mem, cur, false)))
@@ -397,7 +405,7 @@ namespace lklayout
             wprintf(L"Windows laid the desktop out differently from the remembered layout for these monitors:\n");
             SameLayout(cur, mem, true);
             int rc = Put(mem, L"remembered layout");
-            wprintf(L"key=%08X %s\n", key, rc == 0 ? L"applied" : L"left");
+            wprintf(L"key=%08X %s\n", key, rc == 0 ? L"applied" : L"failed");
             return rc;
         }
         Layout prev, want;
@@ -413,7 +421,7 @@ namespace lklayout
             SameLayout(cur, want, true);
             int rc = Put(want, L"layout before, minus the monitors that left");
             if (rc == 0) { Save(dir, key, want); }
-            wprintf(L"key=%08X %s\n", key, rc == 0 ? L"derived" : L"left");
+            wprintf(L"key=%08X %s\n", key, rc == 0 ? L"derived" : L"failed");
             return rc;
         }
         wprintf(L"key=%08X left (a set not seen before: Windows' layout stands)\n", key);

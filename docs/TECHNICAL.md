@@ -3,7 +3,7 @@
 The design, the measurements and the history behind LinkLock, for people working on it. For what
 LinkLock is and how to install it, see the [README](../README.md).
 
-**Current release: alpha 0.2.8** - `dist\LinkLock-Setup-0.2.8-alpha.exe` (0.2.8: the layout keeper - one layout remembered per set of connected monitors, and switching a linked monitor off keeps the rest of the layout, including the other pairs and monitors that were off; 0.2.6: a standalone virtual display switched off outside LinkLock - e.g. by Parsec restoring its saved layout - is left off and logged instead of being switched back on; 0.2.5: standalone virtual displays keep the place you give them; no more blinking window). 0.2.0 made the first verified LinkLock (clone pair) the app asked for itself, 0.2.1 shipped it end to end, and 0.2.2 rebuilds the engine around it: every linked display owns a slot with a generated, saved EDID (see "Pairing memory and EDIDs" below), any number of same-size panels link independently, and Start with Windows starts the app hidden in the tray. Release notes in `CHANGELOG.md`; the sections further below that talk about 0.1.x are history.
+**Current release: alpha 0.2.9** - `dist\LinkLock-Setup-0.2.9-alpha.exe` (0.2.9: a GPU that is slow to wake no longer gets the driver killed, and links follow a monitor to another port or GPU; 0.2.8: the layout keeper - one layout remembered per set of connected monitors, and switching a linked monitor off keeps the rest of the layout, including the other pairs and monitors that were off; 0.2.6: a standalone virtual display switched off outside LinkLock - e.g. by Parsec restoring its saved layout - is left off and logged instead of being switched back on; 0.2.5: standalone virtual displays keep the place you give them; no more blinking window). 0.2.0 made the first verified LinkLock (clone pair) the app asked for itself, 0.2.1 shipped it end to end, and 0.2.2 rebuilds the engine around it: every linked display owns a slot with a generated, saved EDID (see "Pairing memory and EDIDs" below), any number of same-size panels link independently, and Start with Windows starts the app hidden in the tray. Release notes in `CHANGELOG.md`; the sections further below that talk about 0.1.x are history.
 (sha256 `28E9B9E4EEC8FD60BEFC7E334DCC8E60299387F26B49EDBD6A3F90A3F4178CC5`, also in CHANGELOG.md).
 It carries the same driver package as 0.1.0 (`DriverVer 12/03/2026,0.1.0.1`): 0.1.1 changed the window
 and the guard, not `lkidd.dll`, and re-adding a driver package whose number HAS moved is what takes the
@@ -70,7 +70,13 @@ virtual=1920x1080@60:100    ; standalone displays, mode:scale
 [pairs]
 slot0=37125,3840,2160,60,60,34,0,13410000000,8A31C2F4|LS27D70xE   ; panel,w,h,Hz,cmW,cmH,noEdid,lastLinked,identity|name
 slot1=37123,3840,2160,60,60,34,0,13410000000,0F7B9E21|LS27D70xE
+[monitors]                  ; 0.2.9: which monitor each target id is (maker and serial)
 ```
+
+- A target id is a GPU connector, so it changes with the port or the GPU. `[monitors]` is how a link
+  follows its monitor (0.2.9): when a known monitor shows up under another id, its link and slot move
+  there. When another monitor takes the port, the link is parked until its own is back. Monitors
+  without a usable serial, and one monitor on two cables, go by target id.
 
 - Mirror slots are 0-3, standalone displays 4-7. A panel keeps its slot for good; a new panel takes a
   free slot, or the one whose panel was unlinked longest ago.
@@ -87,6 +93,8 @@ slot1=37123,3840,2160,60,60,34,0,13410000000,0F7B9E21|LS27D70xE
   crosswise), the slots swap owners instead of being fought over (0.2.3); only a display paired with
   nothing is taken out after three refused clones. `lktray.log` says each
   step.
+- The driver creates each swap-chain's D3D device on that swap-chain's own thread (0.2.1.0): Windows
+  ends a driver whose callbacks do not return within seconds, and a GPU can be that slow after a wake.
 - The layout keeper (0.2.8) runs first in every pass: `lkctl display layout tend`. Windows keeps one
   layout per set of connected monitors and builds a default (everything extended, pairs dissolved)
   for a set it has not seen - which is what a linked panel switching off creates. The keeper remembers

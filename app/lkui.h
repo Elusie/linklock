@@ -25,6 +25,7 @@ struct Panel
     UINT bits = 0;                // 0 = the OS had nothing to say
     wchar_t enc[16] = L"";        // "RGB", "YCbCr 4:2:2", ...
     bool linklock = false;        // our own driver owns this target
+    wchar_t mon[40] = L"";        // who the monitor is on any GPU or port ("SAM:ABCD123456"); may be empty
     bool hasMode = false;
     // Which desktop surface feeds this path: the source id and the adapter that owns it, as
     // `lkctl display panels` prints them (source=/shared_with=, raw_paths.exe calls it cloneGroup).
@@ -112,6 +113,7 @@ bool LinkLockRequested(UINT32 id);          // is LinkLock on for this panel (wh
 bool LinkLockLive(const Panel* panels, UINT count, UINT32 id);
                                             // and is a LinkLock display really riding that panel?
                                             // The window paints "on" only when both are true.
+bool LinkLockDriverDown(void);              // the adapter does not answer (the driver is restarting)
 void LinkLockPanel(const Panel& panel);       // make the request true for this panel
 void UnlinkPanel(UINT32 panelId);         // release the mirror that guards this panel
 bool CreateVirtualDisplays(int count, UINT w, UINT h, UINT refresh, int scalePercent,
