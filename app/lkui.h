@@ -104,6 +104,7 @@ extern Settings g_set;
 extern HINSTANCE g_hInst;
 
 void Log(const wchar_t* fmt, ...);
+bool IsStandalone(const Panel& row);      // a display from the "Virtual displays" page, not a mirror
 bool RunLkctl(const wchar_t* args, wchar_t* out, size_t outChars, int* exitCode);
 UINT ReadPanels(Panel* out, UINT max);
 UINT ReadSlots(Slot* out, UINT max);

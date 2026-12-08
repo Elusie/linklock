@@ -8,6 +8,19 @@ disagreeing precisely because someone had to edit both). The other number, `Driv
 number HAS moved takes the adapter down once, so an app-only release deliberately ships the driver
 package unchanged and `lkctl version` prints both numbers.
 
+## alpha 0.2.10 - a standalone virtual display is described as one
+
+`dist\LinkLock-Setup-0.2.10-alpha.exe`. Driver package unchanged (`DriverVer 12/08/2026,0.2.1.0`):
+window only.
+
+Report from a PC that uses LinkLock only for a virtual display: selecting it said it was mirrored with
+a real screen, and its name was just "display".
+
+- The details card had one text for every LinkLock display. There are three now: a standalone display
+  (linked to nothing, mirrors nothing), one that mirrors a linked monitor, and one keeping the place of
+  a linked monitor that is off. The tile says "standalone" or "for a linked monitor".
+- When Windows reports no name for a LinkLock display, the window shows LinkLock's own ("LinkLock V1").
+
 ## alpha 0.2.9 - a slow GPU no longer takes the driver down, and links follow the monitor
 
 `dist\LinkLock-Setup-0.2.9-alpha.exe`. **New driver package** (`DriverVer 12/08/2026,0.2.1.0`).

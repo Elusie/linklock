@@ -914,7 +914,7 @@ static void DrawCanvas(HDC dc, const RECT& area)
         }
         if (y + rowH <= budget)
         {
-            const wchar_t* kind = p.linklock ? L"LinkLock virtual"
+            const wchar_t* kind = p.linklock ? (IsStandalone(p) ? L"standalone" : L"for a linked monitor")
                                              : (p.conn[0] ? p.conn : L"cable unknown");
             Text(dc, tx, y, tw, gFontSmall, gPal.muted, DT_LEFT, kind);
             y += rowH + gap;
@@ -1034,11 +1034,22 @@ static void DrawLinkPage(HDC dc)
     {
         Chip(dc, x, y, L"virtual display", Mix(Accent(), gPal.panel, 76), Accent(), gPal.accentText);
         y += S(gUi, 26);
+        bool paired = false;
+        for (UINT k = 0; k < gPanelCount; k++)
+        {
+            const Panel& q = gPanels[k];
+            if (!q.linklock && q.x == p->x && q.y == p->y && q.rw == p->rw && q.rh == p->rh) { paired = true; }
+        }
         Text(dc, x, y, w, gFontSmall, ink, DT_LEFT | DT_WORDBREAK,
-             L"This is a LinkLock display: it is mirrored with a real screen, so the two share one "
-             L"desktop surface and show the same picture. While that pair holds, this area keeps its "
-             L"windows when the screen sleeps, is switched off or loses its cable. A LinkLock display "
-             L"that is paired with nothing is released, never left standing on the desktop.");
+             IsStandalone(*p)
+                 ? L"An extra screen without a physical monitor. It is not linked to any of your monitors "
+                   L"and does not mirror anything. You can move it in Windows' display settings, and "
+                   L"remove it on the Virtual displays page."
+             : paired
+                 ? L"This display is mirrored with a linked monitor: both show the same picture. If the "
+                   L"monitor sleeps or is unplugged, its windows stay where they are."
+                 : L"This display is keeping the place of a linked monitor that is asleep, switched off or "
+                   L"unplugged. The windows stay here, and the monitor joins again when it is back.");
     }
     else
     {

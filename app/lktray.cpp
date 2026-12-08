@@ -221,6 +221,7 @@ static bool FieldStr(const wchar_t* line, const wchar_t* key, wchar_t* out, size
 }
 
 // "lkctl display panels --json" -> one entry per active display.
+static int SlotOfRow(const Panel& row);
 UINT ReadPanels(Panel* out, UINT max)
 {
     wchar_t buf[16384];
@@ -273,6 +274,14 @@ UINT ReadPanels(Panel* out, UINT max)
                 if (FieldU(line, L"|src=", &src)) { p.src = (UINT32)src; }
                 if (FieldU(line, L"|srcad=", &srcad)) { p.srcad = (UINT32)srcad; }
                 FieldStr(line, L"|mon=", p.mon, ARRAYSIZE(p.mon));
+                // Windows does not always report our own display's name (seen on a PC with one
+                // standalone display): say the name the app gave it instead of a bare "display".
+                const int slot = SlotOfRow(p);
+                if (p.name[0] == L'\0' && slot >= 0)
+                {
+                    if (slot >= kVirtSlotBase) { StringCchPrintfW(p.name, ARRAYSIZE(p.name), L"LinkLock V%d", slot - kVirtSlotBase + 1); }
+                    else { StringCchPrintfW(p.name, ARRAYSIZE(p.name), L"LinkLock %d", slot + 1); }
+                }
                 out[count++] = p;
             }
         }
@@ -306,6 +315,8 @@ static int SlotOfRow(const Panel& row)
     if (low < 0x100u || low > 0x100u + 31u) { return -1; }
     return (int)(low - 0x100u);
 }
+
+bool IsStandalone(const Panel& row) { return SlotOfRow(row) >= kVirtSlotBase; }
 
 // "lkctl query" -> the driver's slots and which OS target it became.
 UINT ReadSlots(Slot* out, UINT max)
